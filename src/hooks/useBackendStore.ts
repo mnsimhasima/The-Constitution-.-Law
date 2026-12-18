@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { INITIAL_LAW_BOOKS } from '../data/booksData';
+import { getCmsSessionToken } from '../lib/authenticatedFetch';
 import {
   fetchAudioAssetsFromSupabase,
   fetchBookEditionsFromSupabase,
@@ -627,7 +628,7 @@ export function useBackendStore(user: StoreAuthUser | null) {
           .then((r) => (r.ok ? r.json() : null))
           .catch(() => null),
         fetchDailySpotlightsFromSupabase().catch(() => []),
-        isAuthenticatedStaff
+        isAuthenticatedStaff || Boolean(getCmsSessionToken())
           ? fetch('/api/cms/notifications', { cache: 'no-store' })
               .then((r) => (r.ok ? r.json() : null))
               .catch(() => null)
@@ -861,6 +862,73 @@ export function useBackendStore(user: StoreAuthUser | null) {
       cancelled = true;
     };
   }, [loadEditionContentNodes, refreshUnifiedCatalog]);
+
+  const refreshAuthenticatedCmsData = useCallback(async () => {
+    try {
+      const [bootstrapRes, notifRes] = await Promise.all([
+        fetch('/api/supabase/cms/bootstrap', { cache: 'no-store' }).catch(() => null),
+        fetch('/api/cms/notifications', { cache: 'no-store' })
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
+        refreshPlansCatalog().catch(() => null),
+        refreshUnifiedCatalog().catch(() => null),
+        refreshSpotlights().catch(() => null),
+      ]);
+
+      if (bootstrapRes && bootstrapRes.ok) {
+        const remote = (await bootstrapRes.json()) as Partial<PersistedBackendState>;
+        setState((prev) => ({
+          cmsBooks:
+            Array.isArray(remote.cmsBooks) && remote.cmsBooks.length > 0
+              ? remote.cmsBooks
+              : prev.cmsBooks,
+          audioTracks:
+            Array.isArray(remote.audioTracks) && remote.audioTracks.length > 0
+              ? remote.audioTracks
+              : prev.audioTracks,
+          contentAudioMetadata:
+            Array.isArray(remote.contentAudioMetadata) && remote.contentAudioMetadata.length > 0
+              ? remote.contentAudioMetadata.map((item) =>
+                  sanitizeContentAudioMetadataRecord({ ...item, supabaseSynced: true })
+                )
+              : prev.contentAudioMetadata,
+          staffRoles:
+            Array.isArray(remote.staffRoles) && remote.staffRoles.length > 0
+              ? remote.staffRoles
+              : prev.staffRoles,
+          userDirectory:
+            Array.isArray(remote.userDirectory) && remote.userDirectory.length > 0
+              ? remote.userDirectory
+              : prev.userDirectory,
+          communityPosts:
+            Array.isArray(remote.communityPosts) && remote.communityPosts.length > 0
+              ? remote.communityPosts
+              : prev.communityPosts,
+          supportTickets:
+            Array.isArray(remote.supportTickets) && remote.supportTickets.length > 0
+              ? remote.supportTickets
+              : prev.supportTickets,
+          auditLogs:
+            Array.isArray(remote.auditLogs) && remote.auditLogs.length > 0
+              ? remote.auditLogs
+              : prev.auditLogs,
+          sourcesRights:
+            Array.isArray(remote.sourcesRights) && remote.sourcesRights.length > 0
+              ? remote.sourcesRights
+              : prev.sourcesRights,
+          systemSettings: remote.systemSettings
+            ? { ...prev.systemSettings, ...remote.systemSettings }
+            : prev.systemSettings,
+        }));
+      }
+
+      if (notifRes && Array.isArray(notifRes.notifications)) {
+        setCmsNotifications(notifRes.notifications);
+      }
+    } catch {
+      // Keep current cached state if offline
+    }
+  }, [refreshPlansCatalog, refreshSpotlights, refreshUnifiedCatalog]);
 
   // Record authenticated Google user in Supabase user_directory
   useEffect(() => {
@@ -2208,6 +2276,7 @@ export function useBackendStore(user: StoreAuthUser | null) {
     markAllCmsNotificationsRead,
     triggerDailySpotlightReminder,
     refreshUnifiedCatalog,
+    refreshAuthenticatedCmsData,
     loadEditionContentNodes,
     fetchMasterBooks: fetchMasterBooksFromSupabase,
     fetchBookEditions: fetchBookEditionsFromSupabase,

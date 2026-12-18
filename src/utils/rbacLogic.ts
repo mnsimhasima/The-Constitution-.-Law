@@ -87,6 +87,19 @@ export function getAccessibleSections(role: StaffRole): AdminSectionId[] {
   return ROLE_SECTION_ACCESS[role];
 }
 
+export function getDefaultSectionForRole(role: StaffRole): AdminSectionId {
+  switch (role) {
+    case 'admin':
+      return 'overview';
+    case 'editor':
+      return 'books';
+    case 'reviewer':
+      return 'review-queue';
+    case 'security':
+      return 'security-support';
+  }
+}
+
 export function canAccessSection(role: StaffRole, section: AdminSectionId): boolean {
   return ROLE_SECTION_ACCESS[role].includes(section);
 }

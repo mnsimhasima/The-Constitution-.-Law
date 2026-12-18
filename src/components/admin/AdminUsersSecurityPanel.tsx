@@ -27,11 +27,14 @@ import {
   canMonitorUsersAndSecurity,
   ROLE_LABELS,
 } from '../../utils/rbacLogic';
+import type { CmsAuthenticatedUser } from './CmsAuthGate';
+import { CmsStaffAccountsManager } from './CmsStaffAccountsManager';
 
 interface AdminUsersSecurityPanelProps {
   mode: 'users-roles' | 'security-support' | 'community-mod';
   activeRole: StaffRole;
   actor: StaffActor;
+  currentCmsUser?: CmsAuthenticatedUser | null;
   userDirectory: UserDirectoryRecord[];
   supportTickets: SupportTicket[];
   communityPosts: ModerationCommunityPost[];
@@ -55,6 +58,7 @@ export function AdminUsersSecurityPanel({
   mode,
   activeRole,
   actor,
+  currentCmsUser,
   userDirectory,
   supportTickets,
   communityPosts,
@@ -114,6 +118,8 @@ export function AdminUsersSecurityPanel({
             {banner}
           </div>
         )}
+
+        {canManageRoles && <CmsStaffAccountsManager currentCmsUser={currentCmsUser} />}
 
         {canManageRoles && (
           <form

@@ -4,9 +4,27 @@ import { getNativeApiBaseUrl } from './nativeApiBridge.ts';
 let authFetchInstalled = false;
 
 /**
+ * In-memory-only CMS session token (never persisted to localStorage or sessionStorage).
+ * Cleared automatically on sign-out or page reload.
+ */
+let activeCmsSessionToken: string | null = null;
+
+export function setCmsSessionToken(token: string | null): void {
+  activeCmsSessionToken = token && token.trim() ? token.trim() : null;
+}
+
+export function getCmsSessionToken(): string | null {
+  return activeCmsSessionToken;
+}
+
+export function clearCmsSessionToken(): void {
+  activeCmsSessionToken = null;
+}
+
+/**
  * Determines whether a fetch target URL belongs to this app's own `/api/*` backend
  * (same-origin on web or configured live backend origin inside the Capacitor APK).
- * Prevents Firebase ID tokens from ever being sent to third-party origins.
+ * Prevents session tokens from ever being sent to third-party origins.
  */
 export function isFirstPartyApiRequest(input: RequestInfo | URL): boolean {
   const nativeBase = getNativeApiBaseUrl();
@@ -24,7 +42,10 @@ export function isFirstPartyApiRequest(input: RequestInfo | URL): boolean {
   if (rawUrl.startsWith('/api/')) return true;
 
   try {
-    const parsed = new URL(rawUrl, typeof window !== 'undefined' ? window.location.origin : 'http://localhost');
+    const parsed = new URL(
+      rawUrl,
+      typeof window !== 'undefined' ? window.location.origin : 'http://localhost'
+    );
     if (!parsed.pathname.startsWith('/api/')) return false;
     if (typeof window !== 'undefined' && parsed.origin === window.location.origin) {
       return true;
@@ -40,9 +61,9 @@ export function isFirstPartyApiRequest(input: RequestInfo | URL): boolean {
 }
 
 /**
- * Wraps `window.fetch` so authenticated Firebase users automatically include
- * `Authorization: Bearer <Firebase ID Token>` on every first-party `/api/*` request.
- * Works seamlessly on both the web app and the Capacitor Android APK.
+ * Wraps `window.fetch` so authenticated CMS staff (in-memory session Bearer token)
+ * or signed-in Firebase users automatically include `Authorization: Bearer <token>`
+ * on every first-party `/api/*` request.
  */
 export function installAuthenticatedApiFetch(): void {
   if (authFetchInstalled || typeof window === 'undefined' || typeof window.fetch !== 'function') {
@@ -59,32 +80,32 @@ export function installAuthenticatedApiFetch(): void {
       return baseFetch(input, init);
     }
 
-    const currentUser = auth.currentUser;
-    if (!currentUser) {
-      return baseFetch(input, init);
-    }
+    const existingHeaders = new Headers(
+      init?.headers ??
+        (typeof Request !== 'undefined' && input instanceof Request ? input.headers : undefined)
+    );
 
-    try {
-      const existingHeaders = new Headers(
-        init?.headers ?? (typeof Request !== 'undefined' && input instanceof Request ? input.headers : undefined)
-      );
-      if (!existingHeaders.has('Authorization')) {
-        const idToken = await currentUser.getIdToken();
-        if (idToken) {
-          existingHeaders.set('Authorization', `Bearer ${idToken}`);
+    if (!existingHeaders.has('Authorization')) {
+      if (activeCmsSessionToken) {
+        existingHeaders.set('Authorization', `Bearer ${activeCmsSessionToken}`);
+      } else if (auth.currentUser) {
+        try {
+          const idToken = await auth.currentUser.getIdToken();
+          if (idToken) {
+            existingHeaders.set('Authorization', `Bearer ${idToken}`);
+          }
+        } catch {
+          // Fallback cleanly if Firebase token refresh temporarily fails offline
         }
       }
-
-      if (typeof Request !== 'undefined' && input instanceof Request) {
-        const nextRequest = new Request(input, { ...init, headers: existingHeaders });
-        return baseFetch(nextRequest);
-      }
-
-      return baseFetch(input, { ...init, headers: existingHeaders });
-    } catch {
-      // Fallback to unauthenticated fetch if Firebase token refresh temporarily fails offline
-      return baseFetch(input, init);
     }
+
+    if (typeof Request !== 'undefined' && input instanceof Request) {
+      const nextRequest = new Request(input, { ...init, headers: existingHeaders });
+      return baseFetch(nextRequest);
+    }
+
+    return baseFetch(input, { ...init, headers: existingHeaders });
   };
 
   try {

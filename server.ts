@@ -52,6 +52,8 @@ import {
   securityHeadersMiddleware,
   type AuthenticatedRequest,
 } from './src/server/securityMiddleware.ts';
+import { cmsAuthStore } from './src/server/cmsAuthStore.ts';
+import { extractBearerToken } from './src/server/firebaseAuthGuard.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -100,9 +102,16 @@ async function startServer() {
     bucketName: 'apk-download',
   });
 
-  // Cryptographic Firebase Auth + Server-Side RBAC & Ownership Guards
+  const cmsAuthLimiter = createRateLimiter({
+    windowMs: 15 * 60_000,
+    maxRequests: 25,
+    bucketName: 'cms-auth-login',
+  });
+
+  // Cryptographic Firebase Auth + CMS Staff Session + Server-Side RBAC & Ownership Guards
   const { attachOptionalAuth, requireAuth, requireOwnerOrStaff, requireStaffRole } = createAuthGuards({
     getStaffRoles: async () => (await supabaseDataService.getCmsBootstrap()).staffRoles,
+    verifyCmsSessionToken: (token) => cmsAuthStore.verifySessionToken(token),
   });
   const requireAdmin = requireStaffRole(['admin']);
   const requireEditorial = requireStaffRole(['admin', 'editor']);
@@ -118,6 +127,154 @@ async function startServer() {
   // Health check
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', service: 'constitution-law-backend' });
+  });
+
+  // =========================================================================
+  // BACKEND CMS AUTHENTICATION & SUPER ADMIN STAFF ACCOUNT MANAGEMENT APIs
+  // =========================================================================
+  app.get('/api/cms/auth/status', async (_req, res) => {
+    try {
+      const status = await cmsAuthStore.getAuthStatus();
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json(status);
+    } catch {
+      res.status(500).json({ error: 'Unable to check CMS authentication status.' });
+    }
+  });
+
+  app.post('/api/cms/auth/setup', cmsAuthLimiter, async (req, res) => {
+    try {
+      const result = await cmsAuthStore.claimInitialSuperAdmin({
+        username: String(req.body?.username ?? ''),
+        password: String(req.body?.password ?? ''),
+        displayName: typeof req.body?.displayName === 'string' ? req.body.displayName : undefined,
+        email: typeof req.body?.email === 'string' ? req.body.email : undefined,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(201).json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to initialize Super Admin account.';
+      const status = /already/i.test(msg) ? 409 : 400;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.post('/api/cms/auth/login', cmsAuthLimiter, async (req, res) => {
+    try {
+      const username = typeof req.body?.username === 'string' ? req.body.username : '';
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const result = await cmsAuthStore.authenticate(username, password);
+      if (!result) {
+        res.status(401).json({ error: 'Invalid username or password, or account is disabled.' });
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json(result);
+    } catch {
+      res.status(500).json({ error: 'Authentication failed. Please try again.' });
+    }
+  });
+
+  app.get('/api/cms/auth/me', requireAnyStaff, (req: AuthenticatedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.cmsStaffUser) {
+      res.status(200).json({ user: req.cmsStaffUser });
+      return;
+    }
+    res.status(200).json({
+      user: {
+        id: req.authUser?.uid ?? 'staff',
+        username: req.authUser?.email ?? 'staff',
+        displayName: req.authUser?.name ?? req.authUser?.email ?? 'Staff User',
+        email: req.authUser?.email ?? '',
+        role: req.authRole ?? 'editor',
+        isSuperAdmin: req.authRole === 'admin',
+        active: true,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        lastLoginAt: new Date().toISOString(),
+        createdBy: 'google-auth',
+      },
+    });
+  });
+
+  app.post('/api/cms/auth/logout', (req, res) => {
+    const token = extractBearerToken(req.headers.authorization);
+    if (token) {
+      cmsAuthStore.revokeSessionToken(token);
+    }
+    res.status(200).json({ loggedOut: true });
+  });
+
+  app.get('/api/cms/auth/users', requireAdmin, async (_req, res) => {
+    try {
+      const users = await cmsAuthStore.listUsers();
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json({ users });
+    } catch {
+      res.status(500).json({ error: 'Failed to load CMS staff accounts.' });
+    }
+  });
+
+  app.post('/api/cms/auth/users', requireAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const created = await cmsAuthStore.createUser(
+        {
+          username: String(req.body?.username ?? ''),
+          password: String(req.body?.password ?? ''),
+          displayName: String(req.body?.displayName ?? ''),
+          email: typeof req.body?.email === 'string' ? req.body.email : undefined,
+          role: req.body?.role,
+        },
+        req.cmsStaffUser?.username ?? req.authUser?.email ?? 'superadmin'
+      );
+      res.status(201).json({ user: created });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Could not create CMS staff user.',
+      });
+    }
+  });
+
+  app.patch('/api/cms/auth/users/:userId', requireAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      if (!isValidRecordId(req.params.userId)) {
+        res.status(400).json({ error: 'Invalid user ID.' });
+        return;
+      }
+      const updated = await cmsAuthStore.updateUser(
+        req.params.userId,
+        {
+          username: typeof req.body?.username === 'string' ? req.body.username : undefined,
+          displayName: typeof req.body?.displayName === 'string' ? req.body.displayName : undefined,
+          email: typeof req.body?.email === 'string' ? req.body.email : undefined,
+          role: req.body?.role,
+          active: typeof req.body?.active === 'boolean' ? req.body.active : undefined,
+          password: typeof req.body?.password === 'string' ? req.body.password : undefined,
+        },
+        req.authUser?.uid ?? ''
+      );
+      res.status(200).json({ user: updated });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Could not update CMS staff user.',
+      });
+    }
+  });
+
+  app.delete('/api/cms/auth/users/:userId', requireAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      if (!isValidRecordId(req.params.userId)) {
+        res.status(400).json({ error: 'Invalid user ID.' });
+        return;
+      }
+      const result = await cmsAuthStore.deleteUser(req.params.userId, req.authUser?.uid ?? '');
+      res.status(200).json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Could not delete CMS staff user.',
+      });
+    }
   });
 
   const APK_VERSION = CURRENT_APP_VERSION;

@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { AccountRole, StaffRole, StaffRoleRecord } from '../types/backend.ts';
 import { BOOTSTRAPPED_ADMIN_EMAIL, resolveUserRole } from '../utils/rbacLogic.ts';
+import type { PublicCmsStaffUser } from './cmsAuthStore.ts';
 import {
   extractBearerToken,
   verifyFirebaseIdToken,
@@ -10,6 +11,7 @@ import {
 export interface AuthenticatedRequest extends Request {
   authUser?: VerifiedFirebaseUser;
   authRole?: AccountRole;
+  cmsStaffUser?: PublicCmsStaffUser;
 }
 
 const TRUSTED_ORIGINS_SUFFIXES = ['.run.app', '.constitutionlaw.org'];
@@ -292,10 +294,12 @@ export function createRateLimiter(options: RateLimiterOptions) {
 export interface AuthMiddlewareDeps {
   getStaffRoles: () => Promise<StaffRoleRecord[]>;
   verifyToken?: (token: string) => Promise<VerifiedFirebaseUser | null>;
+  verifyCmsSessionToken?: (token: string) => Promise<PublicCmsStaffUser | null>;
 }
 
 export function createAuthGuards(deps: AuthMiddlewareDeps) {
   const verifyFn = deps.verifyToken ?? ((token: string) => verifyFirebaseIdToken(token));
+  const verifyCmsFn = deps.verifyCmsSessionToken;
 
   const resolveVerifiedRole = async (user: VerifiedFirebaseUser): Promise<AccountRole> => {
     const normalizedEmail = user.email.trim().toLowerCase();
@@ -310,8 +314,41 @@ export function createAuthGuards(deps: AuthMiddlewareDeps) {
     }
   };
 
+  const resolveAuthFromBearer = async (
+    token: string
+  ): Promise<{
+    authUser: VerifiedFirebaseUser;
+    authRole: AccountRole;
+    cmsStaffUser?: PublicCmsStaffUser;
+  } | null> => {
+    // 1. Check CMS staff HMAC session tokens (`cms.<payload>.<sig>`)
+    if (token.startsWith('cms.') && verifyCmsFn) {
+      const cmsUser = await verifyCmsFn(token);
+      if (!cmsUser || !cmsUser.active) return null;
+      return {
+        authUser: {
+          uid: cmsUser.id,
+          email: cmsUser.email || `${cmsUser.username}@constitutionlaw.org`,
+          emailVerified: true,
+          name: cmsUser.displayName,
+        },
+        authRole: cmsUser.role,
+        cmsStaffUser: cmsUser,
+      };
+    }
+
+    // 2. Fallback to cryptographic Firebase ID token verification
+    const verified = await verifyFn(token);
+    if (!verified) return null;
+    const role = await resolveVerifiedRole(verified);
+    return {
+      authUser: verified,
+      authRole: role,
+    };
+  };
+
   /**
-   * Attaches req.authUser & req.authRole when a valid Bearer Firebase ID token is present,
+   * Attaches req.authUser & req.authRole when a valid Bearer token is present,
    * without blocking unauthenticated guest requests.
    */
   const attachOptionalAuth = async (
@@ -324,16 +361,17 @@ export function createAuthGuards(deps: AuthMiddlewareDeps) {
       next();
       return;
     }
-    const verified = await verifyFn(token);
-    if (verified) {
-      req.authUser = verified;
-      req.authRole = await resolveVerifiedRole(verified);
+    const resolved = await resolveAuthFromBearer(token);
+    if (resolved) {
+      req.authUser = resolved.authUser;
+      req.authRole = resolved.authRole;
+      req.cmsStaffUser = resolved.cmsStaffUser;
     }
     next();
   };
 
   /**
-   * Requires a cryptographically valid Firebase ID token in `Authorization: Bearer <token>`.
+   * Requires a cryptographically valid CMS session token or Firebase ID token.
    */
   const requireAuth = async (
     req: AuthenticatedRequest,
@@ -345,13 +383,14 @@ export function createAuthGuards(deps: AuthMiddlewareDeps) {
       res.status(401).json({ error: 'Authentication required. Please sign in to continue.' });
       return;
     }
-    const verified = await verifyFn(token);
-    if (!verified) {
+    const resolved = await resolveAuthFromBearer(token);
+    if (!resolved) {
       res.status(401).json({ error: 'Invalid or expired authentication token.' });
       return;
     }
-    req.authUser = verified;
-    req.authRole = await resolveVerifiedRole(verified);
+    req.authUser = resolved.authUser;
+    req.authRole = resolved.authRole;
+    req.cmsStaffUser = resolved.cmsStaffUser;
     next();
   };
 
