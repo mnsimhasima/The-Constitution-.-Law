@@ -2,20 +2,27 @@ import type { User } from 'firebase/auth';
 import {
   BookOpen,
   Cloud,
+  Download,
   Globe,
   HardDrive,
+  Loader2,
   LogIn,
   LogOut,
   Moon,
   Palette,
+  RefreshCw,
   Settings2,
+  ShieldCheck,
   SlidersHorizontal,
+  Smartphone,
+  Sparkles,
   Sun,
   Trash2,
   UserCog,
   X,
 } from 'lucide-react';
 import { SUPPORTED_LANGUAGES } from '../data/booksData';
+import type { UseAppUpdateCheckResult } from '../hooks/useAppUpdateCheck';
 import type { CloudSyncState } from '../hooks/useLibraryStorage';
 import type {
   AudioMode,
@@ -45,6 +52,7 @@ interface SettingsModalProps {
   onOpenAuthModal: () => void;
   onSignOut: () => Promise<void>;
   onClose: () => void;
+  appUpdate?: UseAppUpdateCheckResult;
 }
 
 const SECTIONS: { id: SettingsSection; label: string; icon: typeof UserCog }[] = [
@@ -71,6 +79,7 @@ export function SettingsModal({
   onOpenAuthModal,
   onSignOut,
   onClose,
+  appUpdate,
 }: SettingsModalProps) {
   if (!isOpen) return null;
 
@@ -281,6 +290,119 @@ export function SettingsModal({
                   </button>
                 )}
               </div>
+
+              {appUpdate && (
+                <div
+                  data-testid="settings-android-apk-card"
+                  className="space-y-3 rounded-2xl border border-blue-200/80 bg-blue-50/60 p-4 dark:border-blue-500/25 dark:bg-blue-500/10"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="flex min-w-0 flex-1 items-start gap-3">
+                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-600/15 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300">
+                        <Smartphone className="h-4 w-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="text-xs font-bold text-slate-950 dark:text-white">
+                            Android Mobile App (APK · v{appUpdate.latestRelease.version})
+                          </p>
+                          {appUpdate.isUpdateAvailable && (
+                            <span className="font-mono text-[10px] font-bold uppercase tracking-[0.12em] text-[#2563EB] dark:text-sky-400">
+                              Update Ready
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
+                          {appUpdate.installedInfo.isNative
+                            ? `Installed: v${appUpdate.installedInfo.version} · Latest: v${appUpdate.latestRelease.version}. Automatic update alerts & in-app installation enabled.`
+                            : appUpdate.latestRelease.title}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid="settings-whats-new-btn"
+                        onClick={() => {
+                          onClose();
+                          appUpdate.openUpdateModal();
+                        }}
+                        className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-blue-200 bg-white px-3 text-xs font-bold text-slate-800 hover:bg-blue-50 dark:border-blue-500/30 dark:bg-[#111622] dark:text-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        <Sparkles className="h-3.5 w-3.5 text-[#2563EB] dark:text-sky-400" />
+                        <span>What&apos;s New</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        data-testid="settings-check-updates-btn"
+                        disabled={appUpdate.isChecking || appUpdate.isDownloading}
+                        onClick={() => void appUpdate.checkForUpdates({ manual: true })}
+                        className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-[#111622] dark:text-slate-200 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${appUpdate.isChecking ? 'animate-spin' : ''}`}
+                        />
+                        <span>{appUpdate.isChecking ? 'Checking…' : 'Check Updates'}</span>
+                      </button>
+
+                      {appUpdate.needsInstallPermission ? (
+                        <button
+                          type="button"
+                          onClick={() => void appUpdate.resumePendingInstall()}
+                          className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 text-xs font-bold text-white shadow-sm hover:bg-emerald-700 cursor-pointer"
+                        >
+                          <ShieldCheck className="h-3.5 w-3.5" />
+                          <span>Install Downloaded APK</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          data-testid="settings-download-apk-btn"
+                          disabled={appUpdate.isDownloading}
+                          onClick={() => void appUpdate.downloadAndInstallUpdate()}
+                          className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-[#2563EB] px-3.5 text-xs font-bold text-white shadow-sm hover:bg-blue-700 disabled:opacity-60 cursor-pointer"
+                        >
+                          {appUpdate.isDownloading ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Download className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {appUpdate.isDownloading
+                              ? `Downloading${appUpdate.downloadProgress !== null ? ` ${appUpdate.downloadProgress}%` : '…'}`
+                              : appUpdate.installedInfo.isNative && appUpdate.isUpdateAvailable
+                                ? `Update to v${appUpdate.latestRelease.version}`
+                                : `Download APK v${appUpdate.latestRelease.version}`}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {appUpdate.isDownloading && (
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-blue-200/70 dark:bg-slate-800">
+                      <div
+                        className="h-full rounded-full bg-[#2563EB] transition-all duration-200"
+                        style={{ width: `${Math.max(8, appUpdate.downloadProgress ?? 12)}%` }}
+                      />
+                    </div>
+                  )}
+
+                  {appUpdate.updateStatusMessage && (
+                    <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                      {appUpdate.updateStatusMessage}
+                    </p>
+                  )}
+
+                  {appUpdate.updateError && (
+                    <p className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                      {appUpdate.updateError}
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

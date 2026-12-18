@@ -58,8 +58,8 @@ function detectBrowserAudioDurationSec(file: File): Promise<number | undefined> 
 
 /**
  * Validates and uploads a manual audio file to the unified Books & Structures endpoint
- * (`/api/books-structures/audio/upload`), returning the persistent stream URL and metadata
- * to be bound 1-to-1 to the exact content block and saved in Firestore.
+ * (`/api/books-structures/audio/upload`), storing it in Supabase S3 ("Constitution Files")
+ * and returning the persistent URL and metadata to bind 1-to-1 to the content node in PostgreSQL.
  */
 export async function uploadAudioFileForContentNode(params: {
   file: File;

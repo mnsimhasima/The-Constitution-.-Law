@@ -1,10 +1,22 @@
 import 'dotenv/config';
 import express from 'express';
+import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, Type } from '@google/genai';
+import {
+  attachGeminiLiveWebSocketServer,
+  callOpenRouterChat,
+  callOpenRouterVoiceSearch,
+  getOpenRouterStatus,
+  searchAllAppContentOnServer,
+  transcribeAudioWithGemini,
+  validateOpenRouterChatPayload,
+  validateOpenRouterVoiceSearchPayload,
+  validateTranscribePayload,
+} from './src/server/aiStudioBridge.ts';
 import {
   COMMUNITY_OFF_TOPIC_ERROR,
   COMMUNITY_PROFANITY_ERROR,
@@ -14,8 +26,32 @@ import { parseBulkBooksCsv, parseBulkBooksJson } from './src/utils/bulkImportPar
 import { INITIAL_LAW_BOOKS } from './src/data/booksData.ts';
 import { computeCatalogVersion } from './src/utils/bookIndexSync.ts';
 import { booksStructuresStore } from './src/server/ottCatalogStore.ts';
-import { getSupabaseRuntimeStatus } from './src/server/supabaseClient.ts';
+import {
+  getSupabaseAdmin,
+  getSupabasePublicConfig,
+  getSupabaseRuntimeStatus,
+  probeSupabaseReachability,
+} from './src/server/supabaseClient.ts';
+import { getSupabaseS3Bucket, uploadAudioToSupabaseS3 } from './src/server/supabaseS3.ts';
 import { isValidRecordId, supabaseDataService } from './src/server/supabaseDataService.ts';
+import { spotlightStore } from './src/server/spotlightStore.ts';
+import { plansStore } from './src/server/plansStore.ts';
+import {
+  CURRENT_APK_FILENAME,
+  CURRENT_APP_VERSION,
+  CURRENT_APP_VERSION_CODE,
+  CURRENT_RELEASE_HIGHLIGHTS,
+  CURRENT_RELEASE_SUMMARY,
+  CURRENT_RELEASE_TITLE,
+} from './src/utils/appRelease.ts';
+import {
+  blockSensitiveProbesMiddleware,
+  createAuthGuards,
+  createRateLimiter,
+  prototypePollutionGuardMiddleware,
+  securityHeadersMiddleware,
+  type AuthenticatedRequest,
+} from './src/server/securityMiddleware.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -35,23 +71,229 @@ const isProduction = process.env.NODE_ENV === 'production';
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
 
-  // Security headers compatible with iframe preview
-  app.use((_req, res, next) => {
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    next();
+  // Defense-in-depth probe blocking, security headers, and strict CORS allowlist
+  app.use(blockSensitiveProbesMiddleware);
+  app.use(securityHeadersMiddleware);
+
+  // Tiered rate limiters protecting AI quotas, media uploads, APK bandwidth, and general API routes
+  const apiGeneralLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 240,
+    bucketName: 'api-general',
+  });
+  const aiQuotaLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 30,
+    bucketName: 'ai-quota',
+  });
+  const mediaUploadLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 30,
+    bucketName: 'media-upload',
+  });
+  const apkDownloadLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 15,
+    bucketName: 'apk-download',
   });
 
+  // Cryptographic Firebase Auth + Server-Side RBAC & Ownership Guards
+  const { attachOptionalAuth, requireAuth, requireOwnerOrStaff, requireStaffRole } = createAuthGuards({
+    getStaffRoles: async () => (await supabaseDataService.getCmsBootstrap()).staffRoles,
+  });
+  const requireAdmin = requireStaffRole(['admin']);
+  const requireEditorial = requireStaffRole(['admin', 'editor']);
+  const requireReviewer = requireStaffRole(['admin', 'reviewer']);
+  const requireSecurity = requireStaffRole(['admin', 'security']);
+  const requireAnyStaff = requireStaffRole(['admin', 'editor', 'reviewer', 'security']);
+
+  app.use('/api', apiGeneralLimiter);
+  app.use('/api/gemini/transcribe', express.json({ limit: '22mb' }));
   app.use(express.json({ limit: '2mb' }));
+  app.use(prototypePollutionGuardMiddleware);
 
   // Health check
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', service: 'constitution-law-backend' });
   });
 
+  const APK_VERSION = CURRENT_APP_VERSION;
+  const APK_VERSION_CODE = CURRENT_APP_VERSION_CODE;
+  const APK_FILENAME = CURRENT_APK_FILENAME;
+  const APK_SUPABASE_KEY = `releases/${APK_FILENAME}`;
+  const APK_CANDIDATE_PATHS = [
+    path.resolve(
+      __dirname,
+      'android',
+      'app',
+      'build',
+      'outputs',
+      'apk',
+      'debug',
+      'app-debug.apk'
+    ),
+    path.resolve(__dirname, 'android', 'releases', APK_FILENAME),
+  ];
+
+  const resolveExistingApkPath = async (): Promise<string | null> => {
+    for (const candidate of APK_CANDIDATE_PATHS) {
+      try {
+        const stat = await fs.stat(candidate);
+        if (stat.isFile() && stat.size > 0) {
+          return candidate;
+        }
+      } catch {
+        // Try next path
+      }
+    }
+    return null;
+  };
+
+  // Authoritative latest Android APK release manifest (polled by installed APKs for automatic update notifications)
+  app.get('/api/app/latest-release', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const apkPath = await resolveExistingApkPath();
+    let byteSize: number | null = null;
+    let publishedAt = new Date().toISOString();
+    if (apkPath) {
+      try {
+        const stat = await fs.stat(apkPath);
+        byteSize = stat.size;
+        publishedAt = stat.mtime.toISOString();
+      } catch {
+        // Ignore stat error
+      }
+    }
+
+    res.status(200).json({
+      version: APK_VERSION,
+      versionCode: APK_VERSION_CODE,
+      apkFilename: APK_FILENAME,
+      title: CURRENT_RELEASE_TITLE,
+      summary: CURRENT_RELEASE_SUMMARY,
+      highlights: [...CURRENT_RELEASE_HIGHLIGHTS],
+      publishedAt,
+      downloadPath: '/api/android/apk',
+      bundlePath: '/api/android/apk-bundle',
+      apkAvailable: Boolean(apkPath),
+      byteSize,
+    });
+  });
+
+  const fetchApkFallbackBuffer = async (): Promise<Buffer | null> => {
+    const admin = getSupabaseAdmin();
+    if (!admin) return null;
+    try {
+      const bucket = getSupabaseS3Bucket();
+      const { data, error } = await admin.storage.from(bucket).download(APK_SUPABASE_KEY);
+      if (error || !data) return null;
+      const arrBuf = await data.arrayBuffer();
+      const buf = Buffer.from(arrBuf);
+      // Cache locally into android/releases for instant subsequent downloads
+      const releaseDir = path.resolve(__dirname, 'android', 'releases');
+      await fs.mkdir(releaseDir, { recursive: true }).catch(() => {});
+      await fs.writeFile(path.resolve(releaseDir, APK_FILENAME), buf).catch(() => {});
+      return buf;
+    } catch {
+      return null;
+    }
+  };
+
+  // Compiled Android APK download endpoint (direct browser download)
+  app.get(['/api/android/apk', '/download/constitution-law.apk'], apkDownloadLimiter, async (_req, res) => {
+    const apkPath = await resolveExistingApkPath();
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    res.setHeader('X-App-Version', APK_VERSION);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Disposition', `attachment; filename="${APK_FILENAME}"`);
+
+    if (apkPath) {
+      res.sendFile(apkPath);
+      return;
+    }
+
+    const fallbackBuffer = await fetchApkFallbackBuffer();
+    if (fallbackBuffer) {
+      res.send(fallbackBuffer);
+      return;
+    }
+
+    res.status(404).json({ error: 'APK file has not been compiled yet.' });
+  });
+
+  // Binary octet-stream endpoint for in-app Blob download (bypasses proxy navigation 403 in iframe)
+  app.get('/api/android/apk-bundle', apkDownloadLimiter, async (_req, res) => {
+    const apkPath = await resolveExistingApkPath();
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('X-App-Version', APK_VERSION);
+    res.setHeader('Cache-Control', 'no-store');
+
+    if (apkPath) {
+      res.sendFile(apkPath);
+      return;
+    }
+
+    const fallbackBuffer = await fetchApkFallbackBuffer();
+    if (fallbackBuffer) {
+      res.send(fallbackBuffer);
+      return;
+    }
+
+    res.status(404).json({ error: 'APK file has not been compiled yet.' });
+  });
+
+  // Publish APK to Supabase Storage ("Constitution Files") and return direct public/signed URLs (Admin only)
+  app.get('/api/android/apk-supabase', requireAdmin, apkDownloadLimiter, async (_req, res) => {
+    try {
+      const apkPath = await resolveExistingApkPath();
+      const apkBuffer = apkPath ? await fs.readFile(apkPath) : await fetchApkFallbackBuffer();
+      if (!apkBuffer) {
+        res.status(404).json({ error: 'APK file has not been compiled yet.' });
+        return;
+      }
+      const bucket = getSupabaseS3Bucket();
+      const s3Result = await uploadAudioToSupabaseS3({
+        key: APK_SUPABASE_KEY,
+        body: apkBuffer,
+        contentType: 'application/octet-stream',
+      });
+      const admin = getSupabaseAdmin();
+      let signedUrl: string | null = null;
+      if (admin) {
+        if (!s3Result) {
+          await admin.storage
+            .from(bucket)
+            .upload(APK_SUPABASE_KEY, apkBuffer, {
+              contentType: 'application/octet-stream',
+              upsert: true,
+            })
+            .catch(() => null);
+        }
+        const { data: signed } = await admin.storage
+          .from(bucket)
+          .createSignedUrl(APK_SUPABASE_KEY, 60 * 60 * 24 * 7, {
+            download: APK_FILENAME,
+          });
+        signedUrl = signed?.signedUrl ?? null;
+      }
+      res.status(200).json({
+        version: APK_VERSION,
+        publicUrl: s3Result?.publicUrl ?? null,
+        signedUrl,
+        byteSize: apkBuffer.byteLength,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to prepare Supabase APK link.',
+      });
+    }
+  });
+
   // Community Text-Only AI + Profanity Moderation Endpoint
-  app.post('/api/community/moderate', async (req, res) => {
+  app.post('/api/community/moderate', aiQuotaLimiter, async (req, res) => {
     const rawContent = typeof req.body?.content === 'string' ? req.body.content : '';
     const content = rawContent.trim();
 
@@ -188,7 +430,7 @@ async function startServer() {
   });
 
   // Server-side bulk JSON / CSV validation helper for Admin & Editor Dashboard
-  app.post('/api/admin/validate-bulk', (req, res) => {
+  app.post('/api/admin/validate-bulk', requireEditorial, (req, res) => {
     const format = req.body?.format === 'csv' ? 'csv' : 'json';
     const payload = typeof req.body?.payload === 'string' ? req.body.payload : '';
     const actor = {
@@ -267,8 +509,8 @@ async function startServer() {
     }
   });
 
-  // Serve authoritative PostgreSQL relational schema blueprint for Books & Structures
-  app.get('/api/books-structures/schema', async (_req, res) => {
+  // Serve authoritative PostgreSQL relational schema blueprint for Books & Structures (Staff only)
+  app.get('/api/books-structures/schema', requireAnyStaff, async (_req, res) => {
     try {
       const schemaSql = await fs.readFile(path.resolve(__dirname, 'database', 'schema.sql'), 'utf-8');
       res.status(200).type('text/plain; charset=utf-8').send(schemaSql);
@@ -309,7 +551,7 @@ async function startServer() {
   });
 
   // Add or update a legal glossary term on a Master Book
-  app.post('/api/books-structures/master-books/:masterBookId/glossary', async (req, res) => {
+  app.post('/api/books-structures/master-books/:masterBookId/glossary', requireEditorial, async (req, res) => {
     try {
       const entry = await booksStructuresStore.upsertMasterBookGlossaryTerm(req.params.masterBookId, {
         term: String(req.body?.term ?? ''),
@@ -329,7 +571,7 @@ async function startServer() {
   });
 
   // Create a new Master Book (Constitutional, General Law, or Biography / General)
-  app.post('/api/books-structures/master-books', async (req, res) => {
+  app.post('/api/books-structures/master-books', requireEditorial, async (req, res) => {
     try {
       const masterBook = await booksStructuresStore.createMasterBook({
         canonicalTitle: String(req.body?.canonicalTitle ?? ''),
@@ -346,7 +588,7 @@ async function startServer() {
   });
 
   // Soft-delete a Master Book and cascade sync tombstones to its editions/chapters/units
-  app.delete('/api/books-structures/master-books/:masterBookId', async (req, res) => {
+  app.delete('/api/books-structures/master-books/:masterBookId', requireAdmin, async (req, res) => {
     try {
       const result = await booksStructuresStore.softDeleteMasterBook(req.params.masterBookId);
       res.status(200).json(result);
@@ -356,7 +598,7 @@ async function startServer() {
   });
 
   // Create a Master Book + One or Multiple Language Editions + Initial Chapter + Initial Articles/Sections/Topics atomically
-  app.post('/api/books-structures/master-books/bundle', async (req, res) => {
+  app.post('/api/books-structures/master-books/bundle', requireEditorial, async (req, res) => {
     try {
       const result = await booksStructuresStore.createMasterBookBundle({
         canonicalTitle: String(req.body?.canonicalTitle ?? ''),
@@ -393,7 +635,7 @@ async function startServer() {
   });
 
   // Create a manually authored Language Edition under a Master Book
-  app.post('/api/books-structures/master-books/:masterBookId/editions', async (req, res) => {
+  app.post('/api/books-structures/master-books/:masterBookId/editions', requireEditorial, async (req, res) => {
     try {
       const edition = await booksStructuresStore.createEdition(req.params.masterBookId, {
         languageCode: String(req.body?.languageCode ?? ''),
@@ -414,7 +656,7 @@ async function startServer() {
   });
 
   // Update Edition metadata / description audio (increments version_number)
-  app.patch('/api/books-structures/editions/:editionId', async (req, res) => {
+  app.patch('/api/books-structures/editions/:editionId', requireEditorial, async (req, res) => {
     try {
       const edition = await booksStructuresStore.updateEdition(req.params.editionId, {
         title: typeof req.body?.title === 'string' ? req.body.title : undefined,
@@ -432,7 +674,7 @@ async function startServer() {
   });
 
   // Add a Chapter to a Language Edition (bumps edition version_number for Delta-Sync)
-  app.post('/api/books-structures/editions/:editionId/chapters', async (req, res) => {
+  app.post('/api/books-structures/editions/:editionId/chapters', requireEditorial, async (req, res) => {
     try {
       const chapter = await booksStructuresStore.createChapter(req.params.editionId, {
         chapterNumber: String(req.body?.chapterNumber ?? ''),
@@ -451,7 +693,7 @@ async function startServer() {
   });
 
   // Update a Chapter (bumps chapter & edition version_number)
-  app.patch('/api/books-structures/chapters/:chapterId', async (req, res) => {
+  app.patch('/api/books-structures/chapters/:chapterId', requireEditorial, async (req, res) => {
     try {
       const chapter = await booksStructuresStore.updateChapter(req.params.chapterId, {
         chapterNumber: typeof req.body?.chapterNumber === 'string' ? req.body.chapterNumber : undefined,
@@ -470,7 +712,7 @@ async function startServer() {
   });
 
   // Soft-delete a Chapter (bumps version_number so offline devices remove it on Delta-Sync)
-  app.delete('/api/books-structures/chapters/:chapterId', async (req, res) => {
+  app.delete('/api/books-structures/chapters/:chapterId', requireAdmin, async (req, res) => {
     try {
       const result = await booksStructuresStore.softDeleteChapter(req.params.chapterId);
       res.status(200).json(result);
@@ -480,7 +722,7 @@ async function startServer() {
   });
 
   // Add an Article (Constitutional), Section (General Law), or Topic (Biography/General) under a Chapter
-  app.post('/api/books-structures/chapters/:chapterId/units', async (req, res) => {
+  app.post('/api/books-structures/chapters/:chapterId/units', requireEditorial, async (req, res) => {
     try {
       const unit = await booksStructuresStore.createLegalUnit(req.params.chapterId, {
         unitNumber: String(req.body?.unitNumber ?? ''),
@@ -512,7 +754,7 @@ async function startServer() {
   });
 
   // Update an Article, Section, or Topic
-  app.patch('/api/books-structures/units/:unitId', async (req, res) => {
+  app.patch('/api/books-structures/units/:unitId', requireEditorial, async (req, res) => {
     try {
       const unit = await booksStructuresStore.updateLegalUnit(req.params.unitId, {
         unitNumber: typeof req.body?.unitNumber === 'string' ? req.body.unitNumber : undefined,
@@ -544,7 +786,7 @@ async function startServer() {
   });
 
   // Soft-delete an Article, Section, or Topic
-  app.delete('/api/books-structures/units/:unitId', async (req, res) => {
+  app.delete('/api/books-structures/units/:unitId', requireAdmin, async (req, res) => {
     try {
       const result = await booksStructuresStore.softDeleteLegalUnit(req.params.unitId);
       res.status(200).json(result);
@@ -554,7 +796,7 @@ async function startServer() {
   });
 
   // Upload & bind a manual audio file 1-to-1 to a Book Overview, Chapter, or Article/Section/Topic block
-  app.post('/api/books-structures/audio/upload', express.json({ limit: '15mb' }), async (req, res) => {
+  app.post('/api/books-structures/audio/upload', requireEditorial, mediaUploadLimiter, express.json({ limit: '15mb' }), prototypePollutionGuardMiddleware, async (req, res) => {
     try {
       const asset = await booksStructuresStore.saveUploadedAudio({
         entityType: req.body?.entityType,
@@ -632,7 +874,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/books-structures/editions/:editionId/content-nodes', async (req, res) => {
+  app.post('/api/books-structures/editions/:editionId/content-nodes', requireEditorial, async (req, res) => {
     try {
       const rawType = req.body?.nodeType;
       const nodeType =
@@ -676,7 +918,7 @@ async function startServer() {
     }
   });
 
-  app.patch('/api/books-structures/content-nodes/:nodeId', async (req, res) => {
+  app.patch('/api/books-structures/content-nodes/:nodeId', requireEditorial, async (req, res) => {
     try {
       const node = await booksStructuresStore.updateContentNode(req.params.nodeId, {
         nodeNumber: typeof req.body?.nodeNumber === 'string' ? req.body.nodeNumber : undefined,
@@ -713,7 +955,7 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/books-structures/content-nodes/:nodeId', async (req, res) => {
+  app.delete('/api/books-structures/content-nodes/:nodeId', requireAdmin, async (req, res) => {
     try {
       const result = await booksStructuresStore.softDeleteContentNode(req.params.nodeId);
       res.status(200).json(result);
@@ -747,11 +989,36 @@ async function startServer() {
     res.status(200).json(getSupabaseRuntimeStatus());
   });
 
-  app.get('/api/supabase/cms/bootstrap', async (_req, res) => {
+  app.get('/api/supabase/public-config', async (_req, res) => {
+    await probeSupabaseReachability();
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json(getSupabasePublicConfig());
+  });
+
+  app.get('/api/supabase/cms/bootstrap', attachOptionalAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const payload = await supabaseDataService.getCmsBootstrap();
+      const isVerifiedStaff = Boolean(req.authRole && req.authRole !== 'user');
       res.setHeader('Cache-Control', 'no-store');
-      res.status(200).json(payload);
+      if (isVerifiedStaff) {
+        res.status(200).json(payload);
+        return;
+      }
+      // Redact private staff/user PII, support tickets, audit logs, and unpublished drafts for non-staff callers
+      const callerUid = req.authUser?.uid;
+      res.status(200).json({
+        ...payload,
+        cmsBooks: payload.cmsBooks.filter((b) => b.status === 'published'),
+        communityPosts: payload.communityPosts.filter((p) => p.moderationStatus === 'approved'),
+        userDirectory: [],
+        staffRoles: [],
+        supportTickets: callerUid
+          ? payload.supportTickets.filter((t) => t.userId === callerUid)
+          : [],
+        auditLogs: [],
+        sourcesRights: [],
+        systemSettings: null,
+      });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to load CMS data from Supabase.',
@@ -759,7 +1026,7 @@ async function startServer() {
     }
   });
 
-  app.put('/api/supabase/cms/books/:bookId', async (req, res) => {
+  app.put('/api/supabase/cms/books/:bookId', requireEditorial, async (req, res) => {
     try {
       const bookId = req.params.bookId;
       if (!isValidRecordId(bookId) || !req.body?.book) {
@@ -773,7 +1040,7 @@ async function startServer() {
     }
   });
 
-  app.patch('/api/supabase/cms/books/:bookId/review', async (req, res) => {
+  app.patch('/api/supabase/cms/books/:bookId/review', requireReviewer, async (req: AuthenticatedRequest, res) => {
     try {
       const bookId = req.params.bookId;
       if (!isValidRecordId(bookId)) {
@@ -783,7 +1050,7 @@ async function startServer() {
       await supabaseDataService.reviewCmsBook(
         bookId,
         req.body?.status,
-        String(req.body?.reviewedByEmail ?? ''),
+        req.authUser?.email || String(req.body?.reviewedByEmail ?? ''),
         String(req.body?.reviewNotes ?? '')
       );
       res.status(200).json({ updated: true });
@@ -792,7 +1059,7 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/supabase/cms/books/:bookId', async (req, res) => {
+  app.delete('/api/supabase/cms/books/:bookId', requireAdmin, async (req, res) => {
     try {
       if (!isValidRecordId(req.params.bookId)) {
         res.status(400).json({ error: 'Invalid book ID.' });
@@ -805,7 +1072,7 @@ async function startServer() {
     }
   });
 
-  app.put('/api/supabase/cms/content-audio/:audioId', async (req, res) => {
+  app.put('/api/supabase/cms/content-audio/:audioId', requireEditorial, async (req, res) => {
     try {
       const audioId = req.params.audioId;
       if (!isValidRecordId(audioId) || !req.body?.record) {
@@ -822,7 +1089,7 @@ async function startServer() {
     }
   });
 
-  app.patch('/api/supabase/cms/content-audio/:audioId/status', async (req, res) => {
+  app.patch('/api/supabase/cms/content-audio/:audioId/status', requireReviewer, async (req, res) => {
     try {
       if (!isValidRecordId(req.params.audioId)) {
         res.status(400).json({ error: 'Invalid audio ID.' });
@@ -835,7 +1102,7 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/supabase/cms/content-audio/:audioId', async (req, res) => {
+  app.delete('/api/supabase/cms/content-audio/:audioId', requireAdmin, async (req, res) => {
     try {
       if (!isValidRecordId(req.params.audioId)) {
         res.status(400).json({ error: 'Invalid audio ID.' });
@@ -848,7 +1115,7 @@ async function startServer() {
     }
   });
 
-  app.put('/api/supabase/cms/audio-tracks/:trackId', async (req, res) => {
+  app.put('/api/supabase/cms/audio-tracks/:trackId', requireEditorial, async (req, res) => {
     try {
       if (!isValidRecordId(req.params.trackId) || !req.body?.track) {
         res.status(400).json({ error: 'Invalid audio track payload.' });
@@ -864,7 +1131,7 @@ async function startServer() {
     }
   });
 
-  app.patch('/api/supabase/cms/audio-tracks/:trackId/status', async (req, res) => {
+  app.patch('/api/supabase/cms/audio-tracks/:trackId/status', requireReviewer, async (req, res) => {
     try {
       if (!isValidRecordId(req.params.trackId)) {
         res.status(400).json({ error: 'Invalid track ID.' });
@@ -877,15 +1144,25 @@ async function startServer() {
     }
   });
 
-  app.put('/api/supabase/cms/users/:uid', async (req, res) => {
+  app.put('/api/supabase/cms/users/:uid', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       if (!isValidRecordId(req.params.uid) || !req.body?.entry) {
         res.status(400).json({ error: 'Invalid user directory payload.' });
         return;
       }
+      const isAdmin = req.authRole === 'admin';
+      const isSelf = req.authUser?.uid === req.params.uid;
+      if (!isAdmin && !isSelf) {
+        res.status(403).json({ error: 'Access denied. You can only register your own account.' });
+        return;
+      }
       await supabaseDataService.upsertUserDirectoryEntry({
         ...req.body.entry,
         uid: req.params.uid,
+        // Prevent privilege escalation: non-admins can only register themselves with role 'user' and active status
+        role: isAdmin ? req.body.entry.role : 'user',
+        status: isAdmin ? req.body.entry.status : 'active',
+        email: isAdmin ? req.body.entry.email : (req.authUser?.email || req.body.entry.email),
       });
       res.status(200).json({ saved: true });
     } catch (err) {
@@ -893,7 +1170,7 @@ async function startServer() {
     }
   });
 
-  app.put('/api/supabase/cms/staff-roles/:uid', async (req, res) => {
+  app.put('/api/supabase/cms/staff-roles/:uid', requireAdmin, async (req: AuthenticatedRequest, res) => {
     try {
       if (!isValidRecordId(req.params.uid)) {
         res.status(400).json({ error: 'Invalid user ID.' });
@@ -904,7 +1181,7 @@ async function startServer() {
         email: String(req.body?.email ?? ''),
         displayName: String(req.body?.displayName ?? ''),
         role: req.body?.role ?? 'user',
-        assignedBy: String(req.body?.assignedBy ?? 'admin'),
+        assignedBy: req.authUser?.email || String(req.body?.assignedBy ?? 'admin'),
       });
       res.status(200).json({ saved: true });
     } catch (err) {
@@ -912,7 +1189,7 @@ async function startServer() {
     }
   });
 
-  app.patch('/api/supabase/cms/users/:uid/status', async (req, res) => {
+  app.patch('/api/supabase/cms/users/:uid/status', requireSecurity, async (req, res) => {
     try {
       if (!isValidRecordId(req.params.uid)) {
         res.status(400).json({ error: 'Invalid user ID.' });
@@ -925,15 +1202,17 @@ async function startServer() {
     }
   });
 
-  app.put('/api/supabase/cms/community-posts/:postId', async (req, res) => {
+  app.put('/api/supabase/cms/community-posts/:postId', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       if (!isValidRecordId(req.params.postId) || !req.body?.post) {
         res.status(400).json({ error: 'Invalid community post payload.' });
         return;
       }
+      const isStaff = Boolean(req.authRole && req.authRole !== 'user');
       const saved = await supabaseDataService.upsertCommunityPost({
         ...req.body.post,
         id: req.params.postId,
+        authorId: isStaff ? (req.body.post.authorId ?? req.authUser!.uid) : req.authUser!.uid,
       });
       res.status(200).json({ post: saved });
     } catch (err) {
@@ -941,7 +1220,7 @@ async function startServer() {
     }
   });
 
-  app.patch('/api/supabase/cms/community-posts/:postId/moderate', async (req, res) => {
+  app.patch('/api/supabase/cms/community-posts/:postId/moderate', requireSecurity, async (req, res) => {
     try {
       if (!isValidRecordId(req.params.postId)) {
         res.status(400).json({ error: 'Invalid post ID.' });
@@ -954,15 +1233,18 @@ async function startServer() {
     }
   });
 
-  app.put('/api/supabase/cms/support-tickets/:ticketId', async (req, res) => {
+  app.put('/api/supabase/cms/support-tickets/:ticketId', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       if (!isValidRecordId(req.params.ticketId) || !req.body?.ticket) {
         res.status(400).json({ error: 'Invalid support ticket payload.' });
         return;
       }
+      const isStaff = Boolean(req.authRole && req.authRole !== 'user');
       const saved = await supabaseDataService.upsertSupportTicket({
         ...req.body.ticket,
         id: req.params.ticketId,
+        userId: isStaff ? (req.body.ticket.userId ?? req.authUser!.uid) : req.authUser!.uid,
+        userEmail: isStaff ? (req.body.ticket.userEmail ?? req.authUser!.email) : req.authUser!.email,
       });
       res.status(200).json({ ticket: saved });
     } catch (err) {
@@ -970,7 +1252,7 @@ async function startServer() {
     }
   });
 
-  app.patch('/api/supabase/cms/support-tickets/:ticketId', async (req, res) => {
+  app.patch('/api/supabase/cms/support-tickets/:ticketId', requireSecurity, async (req, res) => {
     try {
       if (!isValidRecordId(req.params.ticketId)) {
         res.status(400).json({ error: 'Invalid ticket ID.' });
@@ -983,20 +1265,24 @@ async function startServer() {
     }
   });
 
-  app.post('/api/supabase/cms/audit-logs', async (req, res) => {
+  app.post('/api/supabase/cms/audit-logs', requireAnyStaff, async (req: AuthenticatedRequest, res) => {
     try {
       if (!req.body?.entry || !isValidRecordId(String(req.body.entry.id ?? ''))) {
         res.status(400).json({ error: 'Invalid audit log payload.' });
         return;
       }
-      await supabaseDataService.appendAuditLog(req.body.entry);
+      await supabaseDataService.appendAuditLog({
+        ...req.body.entry,
+        actorUid: req.authUser?.uid ?? req.body.entry.actorUid,
+        actorEmail: req.authUser?.email || req.body.entry.actorEmail,
+      });
       res.status(201).json({ saved: true });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save audit log.' });
     }
   });
 
-  app.put('/api/supabase/cms/sources-rights/:recordId', async (req, res) => {
+  app.put('/api/supabase/cms/sources-rights/:recordId', requireEditorial, async (req, res) => {
     try {
       if (!isValidRecordId(req.params.recordId) || !req.body?.record) {
         res.status(400).json({ error: 'Invalid source/rights payload.' });
@@ -1012,7 +1298,7 @@ async function startServer() {
     }
   });
 
-  app.put('/api/supabase/cms/system-settings', async (req, res) => {
+  app.put('/api/supabase/cms/system-settings', requireAdmin, async (req, res) => {
     try {
       if (!req.body?.settings) {
         res.status(400).json({ error: 'Invalid system settings payload.' });
@@ -1025,8 +1311,8 @@ async function startServer() {
     }
   });
 
-  // Reader Private Sync Endpoints (Replaces Firestore /users/{uid}/*)
-  app.get('/api/supabase/user/:uid/state', async (req, res) => {
+  // Reader Private Sync Endpoints (Replaces Firestore /users/{uid}/*) — Owner or Admin/Security only
+  app.get('/api/supabase/user/:uid/state', requireOwnerOrStaff('uid'), async (req, res) => {
     try {
       const payload = await supabaseDataService.getUserCloudState(req.params.uid);
       res.setHeader('Cache-Control', 'no-store');
@@ -1036,7 +1322,7 @@ async function startServer() {
     }
   });
 
-  app.put('/api/supabase/user/:uid/profile', async (req, res) => {
+  app.put('/api/supabase/user/:uid/profile', requireOwnerOrStaff('uid'), async (req, res) => {
     try {
       const profile = await supabaseDataService.upsertUserProfile(req.params.uid, req.body ?? {});
       res.status(200).json({ profile });
@@ -1045,7 +1331,7 @@ async function startServer() {
     }
   });
 
-  app.put('/api/supabase/user/:uid/notes/:noteId', async (req, res) => {
+  app.put('/api/supabase/user/:uid/notes/:noteId', requireOwnerOrStaff('uid'), async (req, res) => {
     try {
       const note = await supabaseDataService.upsertUserNote(req.params.uid, {
         id: req.params.noteId,
@@ -1061,7 +1347,7 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/supabase/user/:uid/notes/:noteId', async (req, res) => {
+  app.delete('/api/supabase/user/:uid/notes/:noteId', requireOwnerOrStaff('uid'), async (req, res) => {
     try {
       await supabaseDataService.deleteUserNote(req.params.uid, req.params.noteId);
       res.status(200).json({ deleted: true });
@@ -1070,7 +1356,7 @@ async function startServer() {
     }
   });
 
-  app.put('/api/supabase/user/:uid/annotations/:annId', async (req, res) => {
+  app.put('/api/supabase/user/:uid/annotations/:annId', requireOwnerOrStaff('uid'), async (req, res) => {
     try {
       await supabaseDataService.upsertUserAnnotation(req.params.uid, {
         id: req.params.annId,
@@ -1087,7 +1373,7 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/supabase/user/:uid/annotations/:annId', async (req, res) => {
+  app.delete('/api/supabase/user/:uid/annotations/:annId', requireOwnerOrStaff('uid'), async (req, res) => {
     try {
       await supabaseDataService.deleteUserAnnotation(req.params.uid, req.params.annId);
       res.status(200).json({ deleted: true });
@@ -1096,7 +1382,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/supabase/user/:uid/custom-books/:bookId', async (req, res) => {
+  app.post('/api/supabase/user/:uid/custom-books/:bookId', requireOwnerOrStaff('uid'), async (req, res) => {
     try {
       if (!req.body?.book) {
         res.status(400).json({ error: 'Book payload required.' });
@@ -1110,6 +1396,536 @@ async function startServer() {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save custom book.' });
     }
+  });
+
+  // =========================================================================
+  // DAILY CONSTITUTION SPOTLIGHT, VIDEO/AUDIO STREAMING & CMS NOTIFICATIONS
+  // =========================================================================
+  const PUBLIC_MEDIA_DIR = path.resolve(__dirname, 'public', 'media');
+  app.use(
+    '/media',
+    express.static(PUBLIC_MEDIA_DIR, {
+      acceptRanges: true,
+      maxAge: '7d',
+    })
+  );
+
+  // Mobile Studio Screen — Today's Auto-Rendered Spotlight
+  app.get('/api/spotlights/today', async (_req, res) => {
+    try {
+      const payload = await spotlightStore.getTodaySpotlight(new Date());
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json(payload);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load today’s spotlight.',
+      });
+    }
+  });
+
+  // List all Daily Spotlights (CMS + Mobile history)
+  app.get('/api/spotlights', async (_req, res) => {
+    try {
+      const spotlights = await spotlightStore.listSpotlights();
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json({ spotlights });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to list daily spotlights.',
+      });
+    }
+  });
+
+  // Create or update a Daily Spotlight + ordered frames from CMS
+  app.put('/api/spotlights/:spotlightId', requireEditorial, async (req, res) => {
+    try {
+      if (!isValidRecordId(req.params.spotlightId)) {
+        res.status(400).json({ error: 'Invalid spotlight ID.' });
+        return;
+      }
+      const spotlight = await spotlightStore.upsertSpotlight({
+        ...(req.body?.spotlight ?? req.body ?? {}),
+        id: req.params.spotlightId,
+      });
+      res.status(200).json({ spotlight });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to save daily spotlight.',
+      });
+    }
+  });
+
+  app.post('/api/spotlights', requireEditorial, async (req, res) => {
+    try {
+      const spotlight = await spotlightStore.upsertSpotlight(req.body?.spotlight ?? req.body ?? {});
+      res.status(201).json({ spotlight });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to create daily spotlight.',
+      });
+    }
+  });
+
+  app.delete('/api/spotlights/:spotlightId', requireAdmin, async (req, res) => {
+    try {
+      if (!isValidRecordId(req.params.spotlightId)) {
+        res.status(400).json({ error: 'Invalid spotlight ID.' });
+        return;
+      }
+      const result = await spotlightStore.softDeleteSpotlight(req.params.spotlightId);
+      res.status(200).json(result);
+    } catch (err) {
+      res.status(404).json({
+        error: err instanceof Error ? err.message : 'Spotlight not found.',
+      });
+    }
+  });
+
+  // Upload Video, Audio, or Image for Spotlight Frames -> Supabase S3 ("Constitution Files")
+  app.post('/api/spotlights/media/upload', requireEditorial, mediaUploadLimiter, express.json({ limit: '65mb' }), prototypePollutionGuardMiddleware, async (req, res) => {
+    try {
+      const uploaded = await spotlightStore.saveUploadedMedia({
+        spotlightId: typeof req.body?.spotlightId === 'string' ? req.body.spotlightId : undefined,
+        frameId: typeof req.body?.frameId === 'string' ? req.body.frameId : undefined,
+        originalFilename: String(req.body?.originalFilename ?? 'spotlight-media.mp4'),
+        mimeType: String(req.body?.mimeType ?? ''),
+        base64Data: String(req.body?.base64Data ?? ''),
+      });
+      res.status(201).json(uploaded);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Media upload failed.',
+      });
+    }
+  });
+
+  // Stream uploaded or sample Spotlight Video/Audio with HTTP 206 Range support
+  app.get('/api/spotlights/media/:assetId', async (req, res) => {
+    try {
+      const file = await spotlightStore.readMediaAsset(req.params.assetId);
+      if (!file) {
+        res.status(404).json({ error: 'Spotlight media asset not found.' });
+        return;
+      }
+
+      const total = file.buffer.byteLength;
+      const rangeHeader = req.headers.range;
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Type', file.mimeType);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+
+      if (rangeHeader) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+        if (match) {
+          const start = match[1] ? Number(match[1]) : 0;
+          const end = match[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
+          if (start >= 0 && start <= end && end < total) {
+            const chunk = file.buffer.subarray(start, end + 1);
+            res.status(206);
+            res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+            res.setHeader('Content-Length', String(chunk.byteLength));
+            res.send(chunk);
+            return;
+          }
+        }
+      }
+
+      res.setHeader('Content-Length', String(total));
+      res.status(200).send(file.buffer);
+    } catch {
+      res.status(500).json({ error: 'Unable to stream spotlight media asset.' });
+    }
+  });
+
+  // CMS Notification Endpoints (12:00 AM Midnight & 06:00 AM Daily Spotlight Reminders)
+  app.get('/api/cms/notifications', requireAnyStaff, async (_req, res) => {
+    try {
+      const notifications = await spotlightStore.listNotifications(new Date());
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json({ notifications });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load CMS notifications.',
+      });
+    }
+  });
+
+  app.post('/api/cms/notifications/trigger-daily', requireAnyStaff, async (req, res) => {
+    try {
+      const slot = req.body?.slot === '06:00' ? '06:00' : '00:00';
+      const notification = await spotlightStore.triggerReminderNow(slot, new Date());
+      res.status(201).json({ notification });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to trigger daily reminder.',
+      });
+    }
+  });
+
+  app.post('/api/cms/notifications/read-all', requireAnyStaff, async (_req, res) => {
+    try {
+      await spotlightStore.markAllNotificationsRead();
+      res.status(200).json({ updated: true });
+    } catch {
+      res.status(500).json({ error: 'Failed to mark notifications read.' });
+    }
+  });
+
+  app.post('/api/cms/notifications/:notifId/read', requireAnyStaff, async (req, res) => {
+    try {
+      if (!isValidRecordId(req.params.notifId)) {
+        res.status(400).json({ error: 'Invalid notification ID.' });
+        return;
+      }
+      const notification = await spotlightStore.markNotificationRead(req.params.notifId);
+      res.status(200).json({ notification });
+    } catch {
+      res.status(500).json({ error: 'Failed to mark notification read.' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Dynamic Plans, 2-Level Categories & User Progress Endpoints
+  // ---------------------------------------------------------------------------
+  app.get('/api/plans/bootstrap', attachOptionalAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const isVerifiedStaff = Boolean(req.authRole && req.authRole !== 'user');
+      const includeDrafts = isVerifiedStaff && req.query.includeDrafts === 'true';
+      const payload = await plansStore.getBootstrap(includeDrafts);
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json(payload);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load plans catalog.',
+      });
+    }
+  });
+
+  app.get('/api/plans/categories', async (req, res) => {
+    try {
+      const includeInactive = req.query.includeInactive !== 'false';
+      const categories = await plansStore.listCategories(includeInactive);
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json({ categories });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load plan categories.',
+      });
+    }
+  });
+
+  app.post('/api/plans/categories/reorder', requireEditorial, async (req, res) => {
+    try {
+      const orderedIds = Array.isArray(req.body?.orderedIds)
+        ? req.body.orderedIds.map((v: unknown) => String(v))
+        : [];
+      const categories = await plansStore.reorderCategories(orderedIds);
+      res.status(200).json({ categories });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to reorder categories.',
+      });
+    }
+  });
+
+  app.post('/api/plans/categories', requireEditorial, async (req, res) => {
+    try {
+      const category = await plansStore.upsertCategory(req.body?.category ?? req.body ?? {});
+      res.status(201).json({ category });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to create plan category.',
+      });
+    }
+  });
+
+  app.put('/api/plans/categories/:categoryId', requireEditorial, async (req, res) => {
+    try {
+      if (!isValidRecordId(req.params.categoryId)) {
+        res.status(400).json({ error: 'Invalid category ID.' });
+        return;
+      }
+      const category = await plansStore.upsertCategory({
+        ...(req.body?.category ?? req.body ?? {}),
+        id: req.params.categoryId,
+      });
+      res.status(200).json({ category });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update plan category.',
+      });
+    }
+  });
+
+  app.delete('/api/plans/categories/:categoryId', requireAdmin, async (req, res) => {
+    try {
+      if (!isValidRecordId(req.params.categoryId)) {
+        res.status(400).json({ error: 'Invalid category ID.' });
+        return;
+      }
+      const result = await plansStore.deleteCategory(req.params.categoryId);
+      res.status(200).json(result);
+    } catch (err) {
+      res.status(404).json({
+        error: err instanceof Error ? err.message : 'Category not found.',
+      });
+    }
+  });
+
+  app.post('/api/plans/media/upload', requireEditorial, mediaUploadLimiter, express.json({ limit: '65mb' }), prototypePollutionGuardMiddleware, async (req, res) => {
+    try {
+      const uploaded = await plansStore.saveUploadedMedia({
+        planId: typeof req.body?.planId === 'string' ? req.body.planId : undefined,
+        originalFilename: String(req.body?.originalFilename ?? 'plan-media.mp4'),
+        mimeType: String(req.body?.mimeType ?? ''),
+        base64Data: String(req.body?.base64Data ?? ''),
+      });
+      res.status(201).json(uploaded);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Plan media upload failed.',
+      });
+    }
+  });
+
+  app.get('/api/plans/media/:assetId', async (req, res) => {
+    try {
+      const file = await plansStore.readMediaAsset(req.params.assetId);
+      if (!file) {
+        res.status(404).json({ error: 'Plan media asset not found.' });
+        return;
+      }
+      const total = file.buffer.byteLength;
+      const rangeHeader = req.headers.range;
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Type', file.mimeType);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+
+      if (rangeHeader) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+        if (match) {
+          const start = match[1] ? Number(match[1]) : 0;
+          const end = match[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
+          if (start >= 0 && start <= end && end < total) {
+            const chunk = file.buffer.subarray(start, end + 1);
+            res.status(206);
+            res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+            res.setHeader('Content-Length', String(chunk.byteLength));
+            res.send(chunk);
+            return;
+          }
+        }
+      }
+
+      res.setHeader('Content-Length', String(total));
+      res.status(200).send(file.buffer);
+    } catch {
+      res.status(500).json({ error: 'Unable to stream plan media asset.' });
+    }
+  });
+
+  app.get('/api/plans/user/:userId/state', requireOwnerOrStaff('userId'), async (req, res) => {
+    try {
+      const state = await plansStore.getUserPlanState(req.params.userId);
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json(state);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load user plan state.',
+      });
+    }
+  });
+
+  app.post('/api/plans/user/:userId/subscribe', requireOwnerOrStaff('userId'), async (req, res) => {
+    try {
+      const subscription = await plansStore.upsertSubscription({
+        userId: req.params.userId,
+        planId: String(req.body?.planId ?? ''),
+        studyMode: req.body?.studyMode === 'group' ? 'group' : req.body?.studyMode === 'solo' ? 'solo' : undefined,
+        visibleToFriends:
+          typeof req.body?.visibleToFriends === 'boolean' ? req.body.visibleToFriends : undefined,
+        isSaved: typeof req.body?.isSaved === 'boolean' ? req.body.isSaved : undefined,
+        status: req.body?.status === 'completed' ? 'completed' : req.body?.status === 'active' ? 'active' : undefined,
+        rating: typeof req.body?.rating === 'number' ? req.body.rating : undefined,
+        reviewText: typeof req.body?.reviewText === 'string' ? req.body.reviewText : undefined,
+      });
+      res.status(200).json({ subscription });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update plan subscription.',
+      });
+    }
+  });
+
+  app.post('/api/plans/user/:userId/progress', requireOwnerOrStaff('userId'), async (req, res) => {
+    try {
+      const progress = await plansStore.setPlanItemProgress({
+        userId: req.params.userId,
+        planId: String(req.body?.planId ?? ''),
+        planDayId: String(req.body?.planDayId ?? ''),
+        planDayItemId: String(req.body?.planDayItemId ?? ''),
+        isCompleted: Boolean(req.body?.isCompleted ?? true),
+      });
+      res.status(200).json({ progress });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update plan item progress.',
+      });
+    }
+  });
+
+  app.get('/api/plans', attachOptionalAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const isVerifiedStaff = Boolean(req.authRole && req.authRole !== 'user');
+      const includeDrafts = isVerifiedStaff && req.query.includeDrafts !== 'false';
+      const plans = await plansStore.listPlans(includeDrafts);
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json({ plans });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to list plans.',
+      });
+    }
+  });
+
+  app.get('/api/plans/:planId', async (req, res) => {
+    try {
+      if (!isValidRecordId(req.params.planId)) {
+        res.status(400).json({ error: 'Invalid plan ID.' });
+        return;
+      }
+      const plan = await plansStore.getPlanById(req.params.planId);
+      if (!plan) {
+        res.status(404).json({ error: 'Plan not found.' });
+        return;
+      }
+      res.status(200).json({ plan });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load plan.',
+      });
+    }
+  });
+
+  app.post('/api/plans', requireEditorial, async (req, res) => {
+    try {
+      const plan = await plansStore.upsertPlan(req.body?.plan ?? req.body ?? {});
+      res.status(201).json({ plan });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to create plan.',
+      });
+    }
+  });
+
+  app.put('/api/plans/:planId', requireEditorial, async (req, res) => {
+    try {
+      if (!isValidRecordId(req.params.planId)) {
+        res.status(400).json({ error: 'Invalid plan ID.' });
+        return;
+      }
+      const plan = await plansStore.upsertPlan({
+        ...(req.body?.plan ?? req.body ?? {}),
+        id: req.params.planId,
+      });
+      res.status(200).json({ plan });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to save plan.',
+      });
+    }
+  });
+
+  app.patch('/api/plans/:planId/review', requireReviewer, async (req: AuthenticatedRequest, res) => {
+    try {
+      if (!isValidRecordId(req.params.planId)) {
+        res.status(400).json({ error: 'Invalid plan ID.' });
+        return;
+      }
+      const plan = await plansStore.reviewPlan(req.params.planId, {
+        status: req.body?.status,
+        reviewNotes: req.body?.reviewNotes,
+        reviewedByEmail: req.authUser?.email || req.body?.reviewedByEmail,
+      });
+      res.status(200).json({ plan });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to review plan.',
+      });
+    }
+  });
+
+  app.delete('/api/plans/:planId', requireAdmin, async (req, res) => {
+    try {
+      if (!isValidRecordId(req.params.planId)) {
+        res.status(400).json({ error: 'Invalid plan ID.' });
+        return;
+      }
+      const result = await plansStore.deletePlan(req.params.planId);
+      res.status(200).json(result);
+    } catch (err) {
+      res.status(404).json({
+        error: err instanceof Error ? err.message : 'Plan not found.',
+      });
+    }
+  });
+
+  // OpenRouter Server-Side Proxy (uses process.env.OPENROUTER_API_KEY)
+  app.get('/api/openrouter/status', (_req, res) => {
+    res.status(200).json(getOpenRouterStatus());
+  });
+
+  app.post('/api/openrouter/chat', aiQuotaLimiter, async (req, res) => {
+    const validated = validateOpenRouterChatPayload(req.body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+    const originHeader =
+      typeof req.headers.origin === 'string'
+        ? req.headers.origin
+        : typeof req.headers.referer === 'string'
+          ? req.headers.referer
+          : undefined;
+    const result = await callOpenRouterChat(validated.value, originHeader);
+    res.status(result.status).json(result.body);
+  });
+
+  // OpenRouter Live Voice Search (grounds spoken reply in real in-app books, articles, sections & case laws)
+  app.post('/api/openrouter/voice-search', aiQuotaLimiter, async (req, res) => {
+    const validated = validateOpenRouterVoiceSearchPayload(req.body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+    const originHeader =
+      typeof req.headers.origin === 'string'
+        ? req.headers.origin
+        : typeof req.headers.referer === 'string'
+          ? req.headers.referer
+          : undefined;
+    const result = await callOpenRouterVoiceSearch(validated.value, originHeader);
+    res.status(result.status).json(result.body);
+  });
+
+  // Direct in-app search API for Live Voice Mode & instant lookups
+  app.get('/api/app-search', async (req, res) => {
+    const query = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 200) : '';
+    const limitRaw = Number(req.query.limit ?? 8);
+    const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(20, limitRaw)) : 8;
+    const results = await searchAllAppContentOnServer(query || 'available books', limit);
+    res.status(200).json({ query, results });
+  });
+
+  // Gemini 3.5 Transcribe Server-Side Audio Transcription (uses process.env.GEMINI_API_KEY)
+  app.post('/api/gemini/transcribe', aiQuotaLimiter, async (req, res) => {
+    const validated = validateTranscribePayload(req.body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+    const result = await transcribeAudioWithGemini(validated.value);
+    res.status(result.status).json(result.body);
   });
 
   // Strict JSON 404 for unknown /api/* routes (including removed legacy /api/ott/* and /api/tts)
@@ -1183,7 +1999,16 @@ export function injectQuery(url) {
     });
   }
 
-  app.listen(PORT, HOST, () => {
+  // Evaluate Today's Spotlight Auto-Render & 12:00 AM / 06:00 AM CMS Notification Schedule on boot and every 60s
+  void spotlightStore.ensureDailyScheduleEvaluated(new Date()).catch(() => {});
+  setInterval(() => {
+    void spotlightStore.ensureDailyScheduleEvaluated(new Date()).catch(() => {});
+  }, 60_000).unref();
+
+  const server = http.createServer(app);
+  attachGeminiLiveWebSocketServer(server);
+
+  server.listen(PORT, HOST, () => {
     console.log(`The Constitution & Law full-stack server running at http://${HOST}:${PORT}`);
   });
 }

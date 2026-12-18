@@ -20,6 +20,8 @@ export const ROLE_DESCRIPTIONS: Record<StaffRole, string> = {
 const ROLE_SECTION_ACCESS: Record<StaffRole, AdminSectionId[]> = {
   admin: [
     'overview',
+    'daily-spotlight',
+    'plans-cms',
     'books',
     'verses',
     'audio',
@@ -34,6 +36,8 @@ const ROLE_SECTION_ACCESS: Record<StaffRole, AdminSectionId[]> = {
   ],
   editor: [
     'overview',
+    'daily-spotlight',
+    'plans-cms',
     'books',
     'verses',
     'audio',
@@ -43,6 +47,8 @@ const ROLE_SECTION_ACCESS: Record<StaffRole, AdminSectionId[]> = {
   ],
   reviewer: [
     'overview',
+    'daily-spotlight',
+    'plans-cms',
     'review-queue',
     'books',
     'verses',
@@ -128,3 +134,16 @@ export function canEditSourcesRights(role: StaffRole): boolean {
 export function canVerifySourcesRights(role: StaffRole): boolean {
   return role === 'admin' || role === 'reviewer';
 }
+
+export function canManagePlanCatalog(role: StaffRole): boolean {
+  return role === 'admin' || role === 'editor';
+}
+
+export function canReviewAndPublishPlan(role: StaffRole): boolean {
+  return role === 'admin' || role === 'reviewer';
+}
+
+export function canDeletePlanCatalog(role: StaffRole): boolean {
+  return role === 'admin';
+}
+

@@ -31,11 +31,16 @@ import {
   HERO_STUDIO_IMAGE,
   SUPPORTED_LANGUAGES,
 } from '../data/booksData';
-import type { CommunityModerationResponse, ModerationCommunityPost } from '../types/backend';
+import type {
+  CommunityModerationResponse,
+  DailySpotlightRecord,
+  ModerationCommunityPost,
+} from '../types/backend';
 import type { LanguageCode, LawBook, StudioSubTab } from '../types/library';
 import { getLocalizedText } from '../utils/libraryLogic';
 import { computeReadingStreakSummary } from '../utils/readingStreak';
 import { ReadingStreakWidget } from './ReadingStreakWidget';
+import { WelcomeTourBanner } from './WelcomeTourModal';
 
 interface HomeViewProps {
   studioSubTab: StudioSubTab;
@@ -68,6 +73,11 @@ interface HomeViewProps {
   onPlayChapterAudio: (bookId: string, chapterId: string, startClauseIndex?: number) => void;
   onLogReadingMinutes: (deltaMinutes: number) => void;
   onNavigateProfile: () => void;
+  showWelcomeTourBanner?: boolean;
+  onOpenWelcomeTour?: (initialStepIndex?: number) => void;
+  onDismissWelcomeTour?: () => void;
+  todaySpotlight?: DailySpotlightRecord | null;
+  onOpenFullScreenSpotlight?: () => void;
 }
 
 export function HomeView({
@@ -95,6 +105,11 @@ export function HomeView({
   onPlayChapterAudio,
   onLogReadingMinutes,
   onNavigateProfile,
+  showWelcomeTourBanner = false,
+  onOpenWelcomeTour,
+  onDismissWelcomeTour,
+  todaySpotlight,
+  onOpenFullScreenSpotlight,
 }: HomeViewProps) {
   const [dropIndex, setDropIndex] = useState(0);
   const [postDraft, setPostDraft] = useState('');
@@ -458,12 +473,32 @@ export function HomeView({
   // TODAY CONTENT TAB VIEW (Daily Constitution Spotlight, Daily Tasks, Daily Reels, Daily Updates, Daily Events)
   return (
     <div className="space-y-6">
+      {showWelcomeTourBanner && onOpenWelcomeTour && onDismissWelcomeTour && (
+        <WelcomeTourBanner
+          onStartTour={() => onOpenWelcomeTour(0)}
+          onDismiss={onDismissWelcomeTour}
+        />
+      )}
+
       {/* Row 1: Daily Constitution Spotlight + Daily Constitution Tasks */}
       <section className="grid gap-5 lg:grid-cols-12">
-        {spotlightBook && spotlightChapter && spotlightClause && (
-          <div className="relative flex min-h-[320px] min-w-0 flex-col justify-between overflow-hidden rounded-[26px] bg-[#0B1120] p-5 text-white shadow-xl sm:p-7 lg:col-span-7">
+        {(todaySpotlight || (spotlightBook && spotlightChapter && spotlightClause)) && (
+          <div
+            role={onOpenFullScreenSpotlight ? 'button' : undefined}
+            tabIndex={onOpenFullScreenSpotlight ? 0 : undefined}
+            onClick={() => onOpenFullScreenSpotlight?.()}
+            onKeyDown={(e) => {
+              if (onOpenFullScreenSpotlight && (e.key === 'Enter' || e.key === ' ')) {
+                e.preventDefault();
+                onOpenFullScreenSpotlight();
+              }
+            }}
+            className={`relative flex min-h-[320px] min-w-0 flex-col justify-between overflow-hidden rounded-[26px] bg-[#0B1120] p-5 text-white shadow-xl sm:p-7 lg:col-span-7 ${
+              onOpenFullScreenSpotlight ? 'cursor-pointer transition hover:ring-2 hover:ring-blue-500/50' : ''
+            }`}
+          >
             <img
-              src={HERO_STUDIO_IMAGE}
+              src={todaySpotlight?.coverImageUrl || HERO_STUDIO_IMAGE}
               alt="Constitutional studio atrium"
               className="absolute inset-0 h-full w-full object-cover opacity-55"
             />
@@ -475,6 +510,12 @@ export function HomeView({
                 <span>Today’s Constitution Spotlight</span>
               </div>
               <div className="flex items-center gap-1.5 font-mono text-xs text-slate-200 tabular-nums">
+                {todaySpotlight && (
+                  <>
+                    <span>{todaySpotlight.frames.length} frames</span>
+                    <span className="opacity-50">·</span>
+                  </>
+                )}
                 <Flame className="h-3.5 w-3.5 text-amber-400" />
                 <span>{liveStreakDays}d</span>
                 <span className="opacity-50">·</span>
@@ -484,37 +525,80 @@ export function HomeView({
 
             <div className="relative z-10 my-4 max-w-2xl">
               <p className="text-xs font-semibold text-blue-200/90">
-                {getLocalizedText(spotlightBook.title, language)} · {spotlightClause.number}
+                {todaySpotlight
+                  ? `${todaySpotlight.articleNumber} · ${todaySpotlight.spotlightDate}`
+                  : spotlightBook && spotlightClause
+                    ? `${getLocalizedText(spotlightBook.title, language)} · ${spotlightClause.number}`
+                    : 'Constitutional Spotlight'}
               </p>
               <h1 className="mt-1.5 font-display text-2xl font-bold leading-tight tracking-tight text-white sm:text-[28px]">
-                {getLocalizedText(spotlightClause.principle, language)}
+                {todaySpotlight
+                  ? todaySpotlight.title
+                  : spotlightClause
+                    ? getLocalizedText(spotlightClause.principle, language)
+                    : ''}
               </h1>
               <p className="mt-2.5 line-clamp-3 text-sm leading-relaxed text-slate-200">
-                “{getLocalizedText(spotlightClause.text, language)}”
+                {todaySpotlight
+                  ? todaySpotlight.subtitle
+                  : spotlightClause
+                    ? `“${getLocalizedText(spotlightClause.text, language)}”`
+                    : ''}
               </p>
             </div>
 
             <div className="relative z-10 flex flex-wrap items-center gap-2.5">
-              <button
-                type="button"
-                onClick={() =>
-                  onPlayChapterAudio(spotlightBook.id, spotlightChapter.id, spotlightClauseIdx)
-                }
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-2xl bg-[#2563EB] px-5 text-xs font-bold text-white shadow-lg shadow-blue-600/35 transition hover:bg-[#1D4ED8] cursor-pointer"
-              >
-                <Volume2 className="h-4 w-4" />
-                {isSpotlightPlaying ? 'Playing Audio' : 'Listen Now'}
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onOpenReader(spotlightBook.id, spotlightChapter.id, spotlightClause.id)
-                }
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-2xl border border-white/25 bg-white/10 px-4 text-xs font-semibold text-white backdrop-blur-md transition hover:bg-white/20 cursor-pointer"
-              >
-                <BookOpen className="h-4 w-4" />
-                Read & Explain
-              </button>
+              {onOpenFullScreenSpotlight && todaySpotlight ? (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenFullScreenSpotlight();
+                  }}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-2xl bg-[#2563EB] px-5 text-xs font-bold text-white shadow-lg shadow-blue-600/35 transition hover:bg-[#1D4ED8] cursor-pointer"
+                >
+                  <Play className="h-4 w-4 fill-current" />
+                  Open Spotlight ({todaySpotlight.frames.length} Frames)
+                </button>
+              ) : null}
+              {spotlightBook && spotlightChapter && spotlightClause && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onPlayChapterAudio(spotlightBook.id, spotlightChapter.id, spotlightClauseIdx);
+                  }}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-2xl border border-white/25 bg-white/10 px-4 text-xs font-semibold text-white backdrop-blur-md transition hover:bg-white/20 cursor-pointer"
+                >
+                  <Volume2 className="h-4 w-4" />
+                  {isSpotlightPlaying ? 'Playing Audio' : 'Listen Now'}
+                </button>
+              )}
+              {spotlightBook && spotlightChapter && spotlightClause && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenReader(spotlightBook.id, spotlightChapter.id, spotlightClause.id);
+                  }}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-2xl border border-white/25 bg-white/10 px-4 text-xs font-semibold text-white backdrop-blur-md transition hover:bg-white/20 cursor-pointer"
+                >
+                  <BookOpen className="h-4 w-4" />
+                  Read & Explain
+                </button>
+              )}
+              {onOpenWelcomeTour && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenWelcomeTour(0);
+                  }}
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-2xl border border-white/20 bg-white/5 px-3.5 text-xs font-semibold text-blue-100 backdrop-blur-md transition hover:bg-white/15 cursor-pointer whitespace-nowrap"
+                >
+                  Tour Guide
+                </button>
+              )}
             </div>
           </div>
         )}

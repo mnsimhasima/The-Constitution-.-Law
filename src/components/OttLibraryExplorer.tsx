@@ -1,5 +1,6 @@
 import {
   CheckCircle2,
+  Clock,
   CloudOff,
   Download,
   Globe,
@@ -18,12 +19,20 @@ import type {
   OttEditionDetailTree,
   OttMasterBookWithEditions,
 } from '../types/ott';
+import { resolveBackendUrl } from '../lib/nativeApiBridge';
 import {
   downloadEditionToOfflineVault,
   getOttOfflineVaultStore,
   removeEditionFromOfflineVault,
   type OfflineEditionPackage,
 } from '../utils/ottOfflineVault';
+import {
+  buildMasterBooksFallbackCatalog,
+  getBundledEditionDetailTree,
+  getBundledMasterBooksWithEditions,
+  synthesizeBrowserWavBlob,
+} from '../utils/bundledOttCatalog';
+import { estimateOttChapterReadingTime } from '../utils/readingTime';
 
 export interface OttFocusTarget {
   masterBookId?: string;
@@ -87,15 +96,23 @@ export function OttLibraryExplorer({
   syncController,
   focusTarget = null,
 }: OttLibraryExplorerProps = {}) {
-  const [masterBooks, setMasterBooks] = useState<OttMasterBookWithEditions[]>([]);
+  const initialBundledMasters = useMemo(() => getBundledMasterBooksWithEditions(), []);
+  const [masterBooks, setMasterBooks] = useState<OttMasterBookWithEditions[]>(initialBundledMasters);
   const [selectedMasterId, setSelectedMasterId] = useState<string>(
-    () => focusTarget?.masterBookId ?? ''
+    () => focusTarget?.masterBookId ?? initialBundledMasters[0]?.id ?? ''
   );
   const [selectedEditionId, setSelectedEditionId] = useState<string>(
-    () => focusTarget?.editionId ?? ''
+    () => focusTarget?.editionId ?? initialBundledMasters[0]?.editions[0]?.id ?? ''
   );
-  const [editionTree, setEditionTree] = useState<OttEditionDetailTree | null>(null);
-  const [selectedChapterId, setSelectedChapterId] = useState<string>('');
+  const [editionTree, setEditionTree] = useState<OttEditionDetailTree | null>(() => {
+    const initialEdId = focusTarget?.editionId ?? initialBundledMasters[0]?.editions[0]?.id ?? '';
+    return initialEdId ? getBundledEditionDetailTree(initialEdId) : null;
+  });
+  const [selectedChapterId, setSelectedChapterId] = useState<string>(() => {
+    const initialEdId = focusTarget?.editionId ?? initialBundledMasters[0]?.editions[0]?.id ?? '';
+    const tree = initialEdId ? getBundledEditionDetailTree(initialEdId) : null;
+    return tree?.chapters[0]?.id ?? '';
+  });
   const focusTargetRef = useRef<OttFocusTarget | null>(focusTarget);
   focusTargetRef.current = focusTarget;
 
@@ -149,8 +166,16 @@ export function OttLibraryExplorer({
       try {
         const resp = await fetch('/api/books-structures/master-books');
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const data = (await resp.json()) as { masterBooks: OttMasterBookWithEditions[] };
-        setMasterBooks(data.masterBooks);
+        const contentType = resp.headers.get('content-type') ?? '';
+        if (!contentType.includes('application/json')) {
+          throw new Error('Non-JSON catalog response');
+        }
+        const data = (await resp.json()) as { masterBooks?: OttMasterBookWithEditions[] };
+        const liveMasters =
+          Array.isArray(data.masterBooks) && data.masterBooks.length > 0
+            ? data.masterBooks
+            : buildMasterBooksFallbackCatalog(localPkgs);
+        setMasterBooks(liveMasters);
 
         const activeFocus = focusTargetRef.current;
         const desiredMasterId =
@@ -163,11 +188,11 @@ export function OttLibraryExplorer({
           selectedEditionId;
 
         const nextMaster =
-          data.masterBooks.find((m) => m.id === desiredMasterId) ??
+          liveMasters.find((m) => m.id === desiredMasterId) ??
           (desiredEditionId
-            ? data.masterBooks.find((m) => m.editions.some((e) => e.id === desiredEditionId))
+            ? liveMasters.find((m) => m.editions.some((e) => e.id === desiredEditionId))
             : undefined) ??
-          data.masterBooks[0];
+          liveMasters[0];
         if (nextMaster) {
           setSelectedMasterId(nextMaster.id);
           const nextEdition =
@@ -178,53 +203,33 @@ export function OttLibraryExplorer({
           }
         }
       } catch {
-        // Offline fallback: reconstruct catalog from private in-app IndexedDB vault
-        if (localPkgs.length > 0) {
-          const grouped = new Map<string, OttMasterBookWithEditions>();
-          for (const pkg of localPkgs) {
-            const existing = grouped.get(pkg.masterBook.id);
-            const summary = {
-              ...pkg.edition,
-              chapterCount: pkg.chapters.length,
-              unitCount: pkg.units.length,
-            };
-            if (existing) {
-              existing.editions.push(summary);
-            } else {
-              grouped.set(pkg.masterBook.id, {
-                ...pkg.masterBook,
-                editions: [summary],
-              });
-            }
-          }
-          const offlineMasters = Array.from(grouped.values());
-          setMasterBooks(offlineMasters);
-          const activeFocus = focusTargetRef.current;
-          const desiredMasterId =
-            preferMasterId ||
-            (activeFocus && activeFocus.token > 0 ? activeFocus.masterBookId : undefined) ||
-            selectedMasterId;
-          const desiredEditionId =
-            preferEditionId ||
-            (activeFocus && activeFocus.token > 0 ? activeFocus.editionId : undefined) ||
-            selectedEditionId;
-          const nextMaster =
-            offlineMasters.find((m) => m.id === desiredMasterId) ??
-            (desiredEditionId
-              ? offlineMasters.find((m) => m.editions.some((e) => e.id === desiredEditionId))
-              : undefined) ??
-            offlineMasters[0];
-          if (nextMaster) {
-            setSelectedMasterId(nextMaster.id);
-            const nextEdition =
-              nextMaster.editions.find((e) => e.id === desiredEditionId) ??
-              nextMaster.editions[0];
-            setSelectedEditionId(nextEdition?.id ?? '');
-          }
-        } else {
-          setErrorMsg(
-            'You are offline and have not downloaded any books into in-app storage yet.'
-          );
+        // Resilient offline & standalone APK fallback: merge downloaded IndexedDB vault
+        // packages on top of the full bundled Books & Structures catalog (never empty!)
+        const fallbackMasters = buildMasterBooksFallbackCatalog(localPkgs);
+        setMasterBooks(fallbackMasters);
+        setErrorMsg(null);
+
+        const activeFocus = focusTargetRef.current;
+        const desiredMasterId =
+          preferMasterId ||
+          (activeFocus && activeFocus.token > 0 ? activeFocus.masterBookId : undefined) ||
+          selectedMasterId;
+        const desiredEditionId =
+          preferEditionId ||
+          (activeFocus && activeFocus.token > 0 ? activeFocus.editionId : undefined) ||
+          selectedEditionId;
+        const nextMaster =
+          fallbackMasters.find((m) => m.id === desiredMasterId) ??
+          (desiredEditionId
+            ? fallbackMasters.find((m) => m.editions.some((e) => e.id === desiredEditionId))
+            : undefined) ??
+          fallbackMasters[0];
+        if (nextMaster) {
+          setSelectedMasterId(nextMaster.id);
+          const nextEdition =
+            nextMaster.editions.find((e) => e.id === desiredEditionId) ??
+            nextMaster.editions[0];
+          setSelectedEditionId(nextEdition?.id ?? '');
         }
       } finally {
         setLoading(false);
@@ -239,18 +244,24 @@ export function OttLibraryExplorer({
       try {
         const resp = await fetch(`/api/books-structures/editions/${encodeURIComponent(editionId)}`);
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const contentType = resp.headers.get('content-type') ?? '';
+        if (!contentType.includes('application/json')) {
+          throw new Error('Non-JSON edition response');
+        }
         const tree = (await resp.json()) as OttEditionDetailTree;
         setEditionTree(tree);
         setSelectedChapterId((prev) =>
           tree.chapters.some((c) => c.id === prev) ? prev : (tree.chapters[0]?.id ?? '')
         );
       } catch {
-        // Transparent offline fallback from internal IndexedDB vault
+        // Transparent offline & APK fallback: check IndexedDB vault first, then bundled seed tree
         const vault = getOttOfflineVaultStore();
-        const pkg = await vault.getPackage(editionId);
-        const allPkgs = await vault.listPackages();
-        if (pkg) {
-          const tree = buildTreeFromOfflinePackage(pkg, allPkgs);
+        const pkg = await vault.getPackage(editionId).catch(() => null);
+        const allPkgs = await vault.listPackages().catch(() => []);
+        const tree = pkg
+          ? buildTreeFromOfflinePackage(pkg, allPkgs)
+          : getBundledEditionDetailTree(editionId);
+        if (tree) {
           setEditionTree(tree);
           setSelectedChapterId((prev) =>
             tree.chapters.some((c) => c.id === prev) ? prev : (tree.chapters[0]?.id ?? '')
@@ -418,7 +429,7 @@ export function OttLibraryExplorer({
     }
 
     // Prefer private in-app IndexedDB audio blob when downloaded (100% offline playback!)
-    let resolvedSrc = audioUrl;
+    let resolvedSrc = resolveBackendUrl(audioUrl);
     let sourceMode: 'offline-vault' | 'stream' = 'stream';
     try {
       const cached = await getOttOfflineVaultStore().getAudioBlob(audioUrl);
@@ -442,6 +453,22 @@ export function OttLibraryExplorer({
       await audioEl.play();
       setIsPlaying(true);
     } catch {
+      // If streaming synthetic demo audio failed (e.g., standalone APK offline), synthesize on-device WAV
+      if (sourceMode === 'stream' && audioUrl.includes('/audio/synth-')) {
+        try {
+          const synthBlob = synthesizeBrowserWavBlob(audioUrl, 2.4);
+          const blobUrl = URL.createObjectURL(synthBlob);
+          objectUrlRef.current = blobUrl;
+          setAudioSourceMode('offline-vault');
+          audioEl.src = blobUrl;
+          audioEl.playbackRate = playbackRate;
+          await audioEl.play();
+          setIsPlaying(true);
+          return;
+        } catch {
+          // fall through
+        }
+      }
       setIsPlaying(false);
     }
   };
@@ -750,30 +777,56 @@ export function OttLibraryExplorer({
             </div>
           )}
 
-          {/* Chapter Navigation Tabs */}
+          {/* Chapter Navigation Cards */}
           <div className="mt-5 border-t border-slate-100 pt-4 dark:border-slate-800">
             <p className="text-[11px] font-bold uppercase tracking-[0.12em] text-slate-500 dark:text-slate-400">
               Chapters &amp; Parts ({editionTree.chapters.length})
             </p>
-            <div className="mt-2.5 flex flex-wrap gap-2">
+            <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
               {editionTree.chapters.map((ch) => {
                 const selected = ch.id === activeChapter?.id;
                 const isChapterCached = Boolean(activeOfflinePkg?.manifest.chapterVersions[ch.id]);
+                const readEstimate = estimateOttChapterReadingTime(ch);
                 return (
                   <button
                     key={ch.id}
                     type="button"
                     onClick={() => setSelectedChapterId(ch.id)}
-                    className={`min-h-[40px] rounded-xl border px-3.5 py-1.5 text-left text-xs transition cursor-pointer ${
+                    aria-pressed={selected}
+                    className={`flex min-h-[68px] flex-col justify-between rounded-2xl border px-3.5 py-3 text-left transition cursor-pointer ${
                       selected
-                        ? 'border-blue-600 bg-blue-600 text-white'
-                        : 'border-slate-200 bg-slate-50 text-slate-800 hover:border-blue-400 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
+                        ? 'border-blue-600 bg-blue-600 text-white shadow-sm'
+                        : 'border-slate-200 bg-slate-50/90 text-slate-800 hover:border-blue-400 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
                     }`}
                   >
-                    <span className="font-bold">{ch.chapterNumber}</span>
-                    <span className={`ml-1.5 ${selected ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'}`}>
-                      {ch.title} {isChapterCached ? '· Offline' : ''}
-                    </span>
+                    <div>
+                      <p className="text-xs font-bold leading-snug">
+                        <span>{ch.chapterNumber}</span>
+                        <span className={`ml-1.5 font-medium ${selected ? 'text-blue-100' : 'text-slate-600 dark:text-slate-300'}`}>
+                          {ch.title}
+                        </span>
+                      </p>
+                    </div>
+                    <p
+                      data-chapter-read-minutes={readEstimate.minutes}
+                      className={`mt-1.5 flex items-center gap-1.5 font-mono text-[11px] tabular-nums ${
+                        selected ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      <span>{readEstimate.label}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {ch.units.length} {unitLabel.toLowerCase()}
+                        {ch.units.length === 1 ? '' : 's'}
+                      </span>
+                      {isChapterCached && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>Offline</span>
+                        </>
+                      )}
+                    </p>
                   </button>
                 );
               })}
@@ -781,24 +834,27 @@ export function OttLibraryExplorer({
           </div>
 
           {/* Active Chapter Overview & Articles / Sections */}
-          {activeChapter && (
+          {activeChapter && (() => {
+            const activeReadEstimate = estimateOttChapterReadingTime(activeChapter);
+            return (
             <div className="mt-5 space-y-4">
               <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-900/60">
-                <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex flex-col gap-3.5 md:flex-row md:items-start md:justify-between">
                   <div className="min-w-0 flex-1">
-                    <p className="font-mono text-[11px] font-semibold text-blue-600 dark:text-blue-400 tabular-nums">
-                      {activeChapter.chapterNumber} · v{activeChapter.versionNumber} ·{' '}
+                    <p className="font-mono text-[11px] font-semibold leading-relaxed text-blue-600 dark:text-blue-400 tabular-nums">
+                      {activeChapter.chapterNumber} · {activeReadEstimate.label} ·{' '}
                       {activeChapter.estimatedMinutes} min listen · {activeChapter.units.length}{' '}
-                      {unitLabel.toLowerCase()}s
+                      {unitLabel.toLowerCase()}
+                      {activeChapter.units.length === 1 ? '' : 's'}
                     </p>
-                    <h3 className="mt-1 font-display text-lg font-bold text-slate-950 dark:text-white">
+                    <h3 className="mt-1 font-display text-lg font-bold leading-snug text-slate-950 dark:text-white">
                       {activeChapter.title}
                     </h3>
-                    <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                    <p className="mt-1.5 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
                       {activeChapter.overviewDefinition}
                     </p>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
                     {activeChapter.overviewAudioUrl && (
                       <button
                         type="button"
@@ -809,7 +865,7 @@ export function OttLibraryExplorer({
                             'Chapter Overview Audio'
                           )
                         }
-                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-slate-900 px-3 text-xs font-bold text-white hover:bg-blue-600 dark:bg-white dark:text-slate-950 cursor-pointer whitespace-nowrap"
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 text-xs font-bold text-white hover:bg-blue-600 dark:bg-white dark:text-slate-950 cursor-pointer whitespace-nowrap"
                       >
                         <Headphones className="h-3.5 w-3.5" />
                         Play Overview
@@ -819,7 +875,7 @@ export function OttLibraryExplorer({
                       type="button"
                       disabled={downloadingKey !== null}
                       onClick={() => void handleDownloadEdition([activeChapter.id])}
-                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 hover:border-blue-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 cursor-pointer whitespace-nowrap"
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-bold text-slate-700 hover:border-blue-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 cursor-pointer whitespace-nowrap"
                     >
                       <Download className="h-3.5 w-3.5" />
                       {activeOfflinePkg?.manifest.chapterVersions[activeChapter.id]
@@ -837,8 +893,8 @@ export function OttLibraryExplorer({
                     key={unit.id}
                     className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#0F131D] sm:p-5"
                   >
-                    <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-3 dark:border-slate-800">
-                      <div>
+                    <div className="flex flex-col gap-3 border-b border-slate-100 pb-3 dark:border-slate-800 sm:flex-row sm:items-start sm:justify-between">
+                      <div className="min-w-0 flex-1">
                         <p className="font-mono text-[11px] font-bold uppercase tracking-[0.1em] text-blue-600 dark:text-blue-400 tabular-nums">
                           {unit.unitNumber} · v{unit.versionNumber}
                         </p>
@@ -856,7 +912,7 @@ export function OttLibraryExplorer({
                               `Full ${unitLabel} Audio`
                             )
                           }
-                          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-blue-50 px-3 text-xs font-bold text-blue-700 hover:bg-blue-600 hover:text-white dark:bg-blue-500/15 dark:text-blue-300 dark:hover:bg-blue-600 dark:hover:text-white cursor-pointer whitespace-nowrap"
+                          className="inline-flex min-h-[38px] shrink-0 self-start items-center gap-1.5 rounded-xl bg-blue-50 px-3 text-xs font-bold text-blue-700 hover:bg-blue-600 hover:text-white dark:bg-blue-500/15 dark:text-blue-300 dark:hover:bg-blue-600 dark:hover:text-white cursor-pointer whitespace-nowrap"
                         >
                           <Volume2 className="h-3.5 w-3.5" />
                           Play Full {unitLabel}
@@ -984,7 +1040,8 @@ export function OttLibraryExplorer({
                 ))}
               </div>
             </div>
-          )}
+            );
+          })()}
         </section>
       )}
 

@@ -6,8 +6,13 @@
 import { CheckCircle2, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AdminDashboard } from './components/admin/AdminDashboard';
+import { AppUpdateModal, AppUpdateNotificationBanner } from './components/AppUpdateModal';
 import { AudioPlayerBar } from './components/AudioPlayerBar';
 import { AuthModal } from './components/AuthModal';
+import {
+  FloatingVoiceAssistant,
+  type AssistantStage,
+} from './components/FloatingVoiceAssistant';
 import { HomeView } from './components/HomeView';
 import { LibraryView } from './components/LibraryView';
 import { NavigationShell, type ReadMenuAction } from './components/NavigationShell';
@@ -17,7 +22,10 @@ import { ProfileQrModal } from './components/ProfileQrModal';
 import { ReaderView } from './components/ReaderView';
 import { SavedView } from './components/SavedView';
 import { SettingsModal } from './components/SettingsModal';
+import { SpotlightReelModal } from './components/SpotlightReelModal';
 import { SupportTicketModal } from './components/SupportTicketModal';
+import { WelcomeTourModal } from './components/WelcomeTourModal';
+import { useAppUpdateCheck } from './hooks/useAppUpdateCheck';
 import { useAudioReader } from './hooks/useAudioReader';
 import { useAuth } from './hooks/useAuth';
 import { useBackendStore } from './hooks/useBackendStore';
@@ -53,6 +61,16 @@ import {
   type CompletedChapterRecord,
   type QuizContextTarget,
 } from './utils/legalQuiz';
+import {
+  hasCompletedWelcomeTour,
+  markWelcomeTourCompleted,
+  type WelcomeTourActionKind,
+} from './utils/welcomeTour';
+import {
+  applySystemBars,
+  resolveSystemBarAppearance,
+  syncNativeSafeAreaInsets,
+} from './utils/systemBars';
 
 function checkIsAdminPath(): boolean {
   if (typeof window === 'undefined') return false;
@@ -79,6 +97,8 @@ export default function App() {
   const [isQrModalOpen, setIsQrModalOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isSupportModalOpen, setIsSupportModalOpen] = useState(false);
+  const [isSpotlightReelOpen, setIsSpotlightReelOpen] = useState(false);
+  const [assistantStage, setAssistantStage] = useState<AssistantStage>('closed');
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
   const [isShellChromeLocked, setIsShellChromeLocked] = useState(false);
   const [chapterAudioSpeeds, setChapterAudioSpeeds] = useState<Record<string, number>>(() =>
@@ -93,10 +113,62 @@ export default function App() {
   const [libraryQuizContext, setLibraryQuizContext] = useState<QuizContextTarget | null>(null);
   const [libraryQuizLaunchToken, setLibraryQuizLaunchToken] = useState<number>(0);
   const [ottFocusTarget, setOttFocusTarget] = useState<OttFocusTarget | null>(null);
+  const [isWelcomeTourOpen, setIsWelcomeTourOpen] = useState(false);
+  const [welcomeTourStep, setWelcomeTourStep] = useState(0);
+  const [showWelcomeTourBanner, setShowWelcomeTourBanner] = useState<boolean>(
+    () => !hasCompletedWelcomeTour()
+  );
 
   const mobileSync = useMobileBackgroundSync({
     enabled: !isAdminRoute,
   });
+
+  const appUpdate = useAppUpdateCheck(!isAdminRoute);
+
+  const mergedNotifications = useMemo(
+    () =>
+      appUpdate.updateNotificationItem
+        ? [appUpdate.updateNotificationItem, ...storage.notifications]
+        : storage.notifications,
+    [appUpdate.updateNotificationItem, storage.notifications]
+  );
+
+  // Sync native Android WindowInsets safe-area padding on launch & orientation changes
+  useEffect(() => {
+    void syncNativeSafeAreaInsets();
+    const t1 = window.setTimeout(() => void syncNativeSafeAreaInsets(), 250);
+    const t2 = window.setTimeout(() => void syncNativeSafeAreaInsets(), 900);
+    const handleViewportUpdate = () => {
+      void syncNativeSafeAreaInsets();
+    };
+    window.addEventListener('resize', handleViewportUpdate);
+    window.addEventListener('orientationchange', handleViewportUpdate);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+      window.removeEventListener('resize', handleViewportUpdate);
+      window.removeEventListener('orientationchange', handleViewportUpdate);
+    };
+  }, []);
+
+  // Dynamically match Android status bar, navigation bar, and HTML theme-color to active theme/screen
+  useEffect(() => {
+    const config = resolveSystemBarAppearance({
+      appDarkMode: storage.preferences.appDarkMode,
+      readerTheme: storage.preferences.readerTheme,
+      activeTab,
+      isSpotlightOpen: isSpotlightReelOpen || assistantStage === 'fullscreen-live',
+      isAdminRoute,
+    });
+    void applySystemBars(config);
+  }, [
+    storage.preferences.appDarkMode,
+    storage.preferences.readerTheme,
+    activeTab,
+    isSpotlightReelOpen,
+    assistantStage,
+    isAdminRoute,
+  ]);
 
   const handleOpenOttEdition = useCallback((masterBookId?: string, editionId?: string) => {
     setOttFocusTarget((prev) => ({
@@ -106,6 +178,19 @@ export default function App() {
     }));
     setActiveTab('library');
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const handleOpenWelcomeTour = useCallback((initialStepIndex = 0) => {
+    setWelcomeTourStep(initialStepIndex);
+    setIsWelcomeTourOpen(true);
+  }, []);
+
+  const handleCloseWelcomeTour = useCallback((markCompleted: boolean) => {
+    setIsWelcomeTourOpen(false);
+    if (markCompleted) {
+      markWelcomeTourCompleted();
+      setShowWelcomeTourBanner(false);
+    }
   }, []);
 
   const handleCommitLibrarySearch = useCallback((query: string) => {
@@ -235,6 +320,7 @@ export default function App() {
       isQrModalOpen ||
       isSettingsOpen ||
       isSupportModalOpen ||
+      assistantStage !== 'closed' ||
       isShellChromeLocked ||
       readSearchOpen ||
       readDrawer !== null,
@@ -479,7 +565,7 @@ export default function App() {
         hasActiveAudio={audioReader.audio.isOpen}
         isAudioPlaying={audioReader.audio.isPlaying}
         user={auth.user}
-        notifications={storage.notifications}
+        notifications={mergedNotifications}
         onMarkNotificationRead={storage.markNotificationRead}
         onMarkAllNotificationsRead={storage.markAllNotificationsRead}
         onOpenAuthModal={() => setIsAuthModalOpen(true)}
@@ -488,6 +574,7 @@ export default function App() {
         onOpenSettings={handleOpenSettings}
         onOpenSupportModal={() => setIsSupportModalOpen(true)}
         onOpenAdminDashboard={navigateToAdmin}
+        onOpenAppUpdateModal={appUpdate.openUpdateModal}
         librarySearch={librarySearch}
         onLibrarySearchChange={setLibrarySearch}
         libraryBooks={mergedBooks}
@@ -581,6 +668,14 @@ export default function App() {
             onPlayChapterAudio={handlePlayChapterAudio}
             onLogReadingMinutes={handleLogReadingMinutes}
             onNavigateProfile={() => setActiveTab('profile')}
+            showWelcomeTourBanner={showWelcomeTourBanner}
+            onOpenWelcomeTour={handleOpenWelcomeTour}
+            onDismissWelcomeTour={() => {
+              markWelcomeTourCompleted();
+              setShowWelcomeTourBanner(false);
+            }}
+            todaySpotlight={backendStore.todaySpotlight}
+            onOpenFullScreenSpotlight={() => setIsSpotlightReelOpen(true)}
           />
         )}
 
@@ -656,6 +751,7 @@ export default function App() {
             onToggleFollowBook={storage.toggleFollowBook}
             onOpenReader={handleOpenReader}
             onPlayChapterAudio={handlePlayChapterAudio}
+            onOpenWelcomeTour={handleOpenWelcomeTour}
           />
         )}
 
@@ -664,10 +760,19 @@ export default function App() {
             books={mergedBooks}
             language={storage.preferences.language}
             searchQuery={plansSearch}
+            onSearchQueryChange={setPlansSearch}
+            onClearSearch={() => setPlansSearch('')}
+            planCategories={backendStore.planCategories}
+            plans={backendStore.publishedPlans}
+            subscriptions={backendStore.planSubscriptions}
+            progressList={backendStore.planItemProgress}
+            onSubscribePlan={backendStore.subscribeToStudyPlan}
+            onToggleSaveStudyPlan={backendStore.toggleSaveStudyPlan}
+            onSetPlanItemCompleted={backendStore.setPlanItemCompleted}
+            onCompleteStudyPlan={backendStore.completeStudyPlan}
             startedPlanIds={storage.startedPlanIds}
             savedPlanIds={storage.savedPlanIds}
             completedPlanDayIds={storage.completedPlanDayIds}
-            onClearSearch={() => setPlansSearch('')}
             onStartPlan={storage.startPlan}
             onToggleSavedPlan={storage.toggleSavedPlan}
             onTogglePlanDayComplete={storage.togglePlanDayComplete}
@@ -723,6 +828,10 @@ export default function App() {
             onLogReadingMinutes={handleLogReadingMinutes}
             mobileSync={mobileSync}
             onOpenOttEdition={handleOpenOttEdition}
+            cmsPlans={backendStore.publishedPlans}
+            planSubscriptions={backendStore.planSubscriptions}
+            onToggleSaveCmsPlan={backendStore.toggleSaveStudyPlan}
+            onOpenPlansTab={() => setActiveTab('plans')}
           />
         )}
       </NavigationShell>
@@ -799,6 +908,7 @@ export default function App() {
         onOpenAuthModal={() => setIsAuthModalOpen(true)}
         onSignOut={auth.signOutUser}
         onClose={() => setIsSettingsOpen(false)}
+        appUpdate={appUpdate}
       />
 
       <SupportTicketModal
@@ -808,6 +918,71 @@ export default function App() {
         onSubmitTicket={backendStore.createSupportTicket}
         onOpenAuthModal={() => setIsAuthModalOpen(true)}
         onClose={() => setIsSupportModalOpen(false)}
+      />
+
+      <SpotlightReelModal
+        isOpen={isSpotlightReelOpen}
+        spotlight={backendStore.todaySpotlight}
+        onClose={() => setIsSpotlightReelOpen(false)}
+        onOpenReader={handleOpenReader}
+      />
+
+      <FloatingVoiceAssistant
+        activeTab={activeTab}
+        hasActiveAudio={audioReader.audio.isOpen}
+        isChromeHidden={isChromeHidden}
+        studyTopic={activeReadBook?.shortTitle}
+        language={storage.preferences.language}
+        books={mergedBooks}
+        plans={backendStore.publishedPlans}
+        onStageChange={setAssistantStage}
+        onOpenReader={handleOpenReader}
+        onPlayChapterAudio={handlePlayChapterAudio}
+        onOpenOttEdition={handleOpenOttEdition}
+        onOpenPlanSearch={(query) => {
+          setPlansSearch(query);
+          setActiveTab('plans');
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }}
+      />
+
+      <WelcomeTourModal
+        isOpen={isWelcomeTourOpen}
+        initialStepIndex={welcomeTourStep}
+        onClose={handleCloseWelcomeTour}
+        onTriggerAction={(actionKind: WelcomeTourActionKind) => {
+          handleCloseWelcomeTour(true);
+          if (actionKind === 'open-ambedkar') {
+            handleOpenReader('ambedkar-constitutional-history', 'amb-ch1-scholarship', 'amb-1-1');
+          } else if (actionKind === 'open-books-structures') {
+            handleOpenOttEdition();
+          } else if (actionKind === 'play-manual-audio') {
+            handlePlayChapterAudio('constitution-india', 'ind-preamble-rights', 0);
+          }
+        }}
+      />
+      <AppUpdateNotificationBanner
+        visible={appUpdate.showUpdateBanner}
+        latestRelease={appUpdate.latestRelease}
+        onOpenUpdateModal={appUpdate.openUpdateModal}
+        onDismiss={appUpdate.dismissUpdateBanner}
+      />
+
+      <AppUpdateModal
+        isOpen={appUpdate.isUpdateModalOpen}
+        installedInfo={appUpdate.installedInfo}
+        latestRelease={appUpdate.latestRelease}
+        isUpdateAvailable={appUpdate.isUpdateAvailable}
+        isChecking={appUpdate.isChecking}
+        isDownloading={appUpdate.isDownloading}
+        downloadProgress={appUpdate.downloadProgress}
+        needsInstallPermission={appUpdate.needsInstallPermission}
+        updateError={appUpdate.updateError}
+        updateStatusMessage={appUpdate.updateStatusMessage}
+        onClose={appUpdate.closeUpdateModal}
+        onCheckForUpdates={() => appUpdate.checkForUpdates({ manual: true })}
+        onDownloadAndInstall={appUpdate.downloadAndInstallUpdate}
+        onResumePendingInstall={appUpdate.resumePendingInstall}
       />
     </>
   );

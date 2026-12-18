@@ -20,6 +20,8 @@ import {
   ListOrdered,
   Loader2,
   MessageSquarePlus,
+  Mic,
+  MicOff,
   Minus,
   Pause,
   Play,
@@ -56,6 +58,7 @@ import type {
   ReaderTheme,
 } from '../types/library';
 import type { OttGlossaryTerm, OttMasterBookGlossaryResponse } from '../types/ott';
+import { getBundledGlossaryForBook } from '../utils/bundledOttCatalog';
 import {
   CHAPTER_AUDIO_SPEED_STEP,
   CHAPTER_SPEED_PRESETS,
@@ -78,6 +81,9 @@ import {
   localizeStructuralLabel,
 } from '../utils/libraryLogic';
 import { buildChapterCacheKey, formatBytes } from '../utils/offlineAudioCache';
+import { mergeDictatedTranscript } from '../utils/speechDictation';
+import { useSpeechDictation } from '../hooks/useSpeechDictation';
+import { useVoiceSearch } from '../hooks/useVoiceSearch';
 import { ChapterExportModal } from './ChapterExportModal';
 import { ClauseShareModal } from './ClauseShareModal';
 import { GlossaryHighlightedText } from './GlossaryHighlightedText';
@@ -264,6 +270,32 @@ export function ReaderView({
   const [pickerOpen, setPickerOpen] = useState(false);
   const [shareTarget, setShareTarget] = useState<{ clause: Clause; excerpt: string } | null>(null);
 
+  const noteDictation = useSpeechDictation({
+    language: preferences.language,
+    onFinalTranscript: (spoken) => {
+      setNoteDraft((prev) => mergeDictatedTranscript(prev, spoken));
+    },
+  });
+
+  const chapterVoiceSearch = useVoiceSearch({
+    language: preferences.language,
+    onTranscript: (spoken) => {
+      setChapterQuery(spoken);
+    },
+  });
+
+  // Stop voice dictation cleanly whenever user closes or switches the focused clause
+  useEffect(() => {
+    noteDictation.stop();
+    noteDictation.clearError();
+  }, [focusedClauseId, noteDictation.stop, noteDictation.clearError]);
+
+  useEffect(() => {
+    if (!searchOpen) {
+      chapterVoiceSearch.stop();
+    }
+  }, [searchOpen, chapterVoiceSearch.stop]);
+
   // Expandable Glossary state (powered by backend Master Book metadata)
   const [glossaryTerms, setGlossaryTerms] = useState<OttGlossaryTerm[]>([]);
   const [matchedMasterBook, setMatchedMasterBook] = useState<
@@ -300,17 +332,32 @@ export function ReaderView({
       bookTitle: activeBook.title.en || activeBook.shortTitle,
     });
 
+    const fallbackGlossary = getBundledGlossaryForBook(
+      activeBook.id,
+      activeBook.title.en || activeBook.shortTitle
+    );
+
     fetch(`/api/books-structures/glossary?${params.toString()}`, {
       signal: controller.signal,
     })
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => {
+        const ct = res.headers.get('content-type') ?? '';
+        return res.ok && ct.includes('application/json') ? res.json() : null;
+      })
       .then((data: OttMasterBookGlossaryResponse | null) => {
-        if (!data || controller.signal.aborted) return;
-        setGlossaryTerms(Array.isArray(data.terms) ? data.terms : []);
-        setMatchedMasterBook(data.matchedMasterBook ?? null);
+        if (controller.signal.aborted) return;
+        if (data && Array.isArray(data.terms) && data.terms.length > 0) {
+          setGlossaryTerms(data.terms);
+          setMatchedMasterBook(data.matchedMasterBook ?? null);
+        } else {
+          setGlossaryTerms(fallbackGlossary.terms);
+          setMatchedMasterBook(fallbackGlossary.matchedMasterBook);
+        }
       })
       .catch(() => {
-        // Offline or cancelled: preserve any previously loaded glossary terms
+        if (controller.signal.aborted) return;
+        setGlossaryTerms(fallbackGlossary.terms);
+        setMatchedMasterBook(fallbackGlossary.matchedMasterBook);
       })
       .finally(() => {
         if (!controller.signal.aborted) {
@@ -551,19 +598,54 @@ export function ReaderView({
       {searchOpen && (
         <div className="rounded-2xl border border-blue-200 bg-white p-3 shadow-sm dark:border-blue-500/30 dark:bg-[#121620]">
           <div className="relative flex items-center gap-2">
-            <Search className="pointer-events-none absolute left-3 h-4 w-4 text-slate-400" />
-            <input
-              type="search"
-              value={chapterQuery}
-              onChange={(e) => setChapterQuery(e.target.value)}
-              placeholder={`Search clauses in ${activeChapter.number}…`}
-              aria-label="Search within chapter"
-              autoFocus
-              className="h-10 min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 pl-9 pr-9 text-xs font-medium text-slate-900 outline-none focus:border-blue-600 focus:bg-white dark:border-slate-700 dark:bg-[#0D111A] dark:text-white"
-            />
+            <div className="relative flex min-w-0 flex-1 items-center">
+              <Search className="pointer-events-none absolute left-3 h-4 w-4 text-slate-400" />
+              <input
+                type="search"
+                value={chapterQuery}
+                onChange={(e) => setChapterQuery(e.target.value)}
+                placeholder={
+                  chapterVoiceSearch.isListening
+                    ? 'Listening… speak article or keyword…'
+                    : `Search clauses in ${activeChapter.number}…`
+                }
+                aria-label="Search within chapter"
+                autoFocus
+                className={`h-10 min-w-0 flex-1 rounded-xl border bg-slate-50 pl-9 pr-10 text-xs font-medium text-slate-900 outline-none focus:border-blue-600 focus:bg-white dark:bg-[#0D111A] dark:text-white ${
+                  chapterVoiceSearch.isListening
+                    ? 'border-rose-500 ring-2 ring-rose-500/20'
+                    : 'border-slate-200 dark:border-slate-700'
+                }`}
+              />
+              <button
+                type="button"
+                data-testid="reader-voice-search-btn"
+                onClick={() => chapterVoiceSearch.toggle()}
+                aria-label={
+                  chapterVoiceSearch.isListening
+                    ? 'Stop voice search'
+                    : 'Search chapter with voice'
+                }
+                aria-pressed={chapterVoiceSearch.isListening}
+                className={`absolute right-1.5 flex h-7 w-7 items-center justify-center rounded-lg transition cursor-pointer ${
+                  chapterVoiceSearch.isListening
+                    ? 'bg-rose-600 text-white'
+                    : 'text-slate-500 hover:bg-blue-50 hover:text-[#2563EB] dark:text-slate-300 dark:hover:bg-blue-500/15 dark:hover:text-blue-400'
+                }`}
+              >
+                {chapterVoiceSearch.isTranscribing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : chapterVoiceSearch.isListening ? (
+                  <MicOff className="h-3.5 w-3.5" />
+                ) : (
+                  <Mic className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </div>
             <button
               type="button"
               onClick={() => {
+                chapterVoiceSearch.stop();
                 setChapterQuery('');
                 onCloseSearch();
               }}
@@ -1733,38 +1815,105 @@ export function ReaderView({
                         </div>
                       </div>
 
-                      {/* Add Private Study Note */}
-                      <form
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          if (!noteDraft.trim()) return;
-                          onSaveNote(
-                            activeBook.id,
-                            activeChapter.id,
-                            clause.id,
-                            noteDraft,
-                            editingNoteId
-                          );
-                          setNoteDraft('');
-                          setEditingNoteId(undefined);
-                        }}
-                        className="flex gap-2"
-                      >
-                        <input
-                          type="text"
-                          value={noteDraft}
-                          onChange={(e) => setNoteDraft(e.target.value)}
-                          placeholder="Add a personal study note…"
-                          className="h-10 min-w-0 flex-1 rounded-xl border border-slate-200 bg-transparent px-3 text-xs outline-none focus:border-blue-600 dark:border-slate-700"
-                        />
-                        <button
-                          type="submit"
-                          className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-[#2563EB] px-3.5 text-xs font-bold text-white transition hover:bg-[#1D4ED8] cursor-pointer"
+                      {/* Add Private Study Note (with Web Speech API Microphone Dictation) */}
+                      <div className="space-y-1.5">
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const combinedDraft = mergeDictatedTranscript(
+                              noteDraft,
+                              noteDictation.interimTranscript
+                            );
+                            if (!combinedDraft.trim()) return;
+                            noteDictation.stop();
+                            onSaveNote(
+                              activeBook.id,
+                              activeChapter.id,
+                              clause.id,
+                              combinedDraft,
+                              editingNoteId
+                            );
+                            setNoteDraft('');
+                            setEditingNoteId(undefined);
+                          }}
+                          className="flex items-center gap-2"
                         >
-                          <MessageSquarePlus className="h-3.5 w-3.5" />
-                          Save
-                        </button>
-                      </form>
+                          <input
+                            type="text"
+                            value={noteDraft}
+                            onChange={(e) => {
+                              setNoteDraft(e.target.value);
+                              if (noteDictation.errorMessage) noteDictation.clearError();
+                            }}
+                            placeholder={
+                              noteDictation.isListening
+                                ? 'Listening… speak your study note'
+                                : 'Add a personal study note…'
+                            }
+                            aria-label="Personal study note"
+                            className="h-10 min-w-0 flex-1 rounded-xl border border-slate-200 bg-transparent px-3 text-xs outline-none focus:border-blue-600 dark:border-slate-700"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => noteDictation.toggle()}
+                            aria-label={
+                              noteDictation.isListening
+                                ? 'Stop voice dictation'
+                                : 'Dictate note with microphone'
+                            }
+                            aria-pressed={noteDictation.isListening}
+                            title={
+                              noteDictation.isListening
+                                ? 'Stop dictating note'
+                                : 'Dictate note using microphone'
+                            }
+                            className={`inline-flex h-10 min-w-[40px] shrink-0 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-xs font-bold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 cursor-pointer ${
+                              noteDictation.isListening
+                                ? 'border-rose-500 bg-rose-600 text-white hover:bg-rose-700'
+                                : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-blue-500 hover:text-blue-600 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:border-blue-400 dark:hover:text-blue-300'
+                            }`}
+                          >
+                            {noteDictation.isListening ? (
+                              <>
+                                <MicOff className="h-4 w-4 shrink-0" />
+                                <span className="hidden sm:inline">Stop</span>
+                              </>
+                            ) : (
+                              <Mic className="h-4 w-4 shrink-0" />
+                            )}
+                          </button>
+                          <button
+                            type="submit"
+                            className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-[#2563EB] px-3.5 text-xs font-bold text-white transition hover:bg-[#1D4ED8] whitespace-nowrap cursor-pointer"
+                          >
+                            <MessageSquarePlus className="h-3.5 w-3.5 shrink-0" />
+                            <span>Save Note</span>
+                          </button>
+                        </form>
+
+                        {noteDictation.isListening && (
+                          <p
+                            role="status"
+                            aria-live="polite"
+                            className="text-[11px] font-medium text-rose-600 dark:text-rose-400"
+                          >
+                            Listening via microphone…
+                            {noteDictation.interimTranscript
+                              ? ` “${noteDictation.interimTranscript}”`
+                              : ' Speak now to dictate your note.'}
+                          </p>
+                        )}
+
+                        {noteDictation.errorMessage && (
+                          <p
+                            role="status"
+                            aria-live="polite"
+                            className="text-[11px] font-medium text-amber-700 dark:text-amber-400"
+                          >
+                            {noteDictation.errorMessage}
+                          </p>
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -1855,7 +2004,7 @@ export function ReaderView({
         role="region"
         aria-label="Chapter playback and navigation bar"
         data-docked-bottom={isChromeHidden ? 'true' : 'false'}
-        className={`fixed inset-x-3 bottom-[72px] z-30 mx-auto max-w-md transition-transform duration-300 ease-out will-change-transform lg:bottom-4 lg:max-w-xl ${
+        className={`fixed inset-x-3 bottom-[calc(72px+var(--safe-bottom))] z-30 mx-auto max-w-md transition-transform duration-300 ease-out will-change-transform lg:bottom-4 lg:max-w-xl ${
           isChromeHidden ? 'translate-y-[62px] lg:translate-y-0' : 'translate-y-0'
         }`}
       >

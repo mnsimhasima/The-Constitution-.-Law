@@ -74,7 +74,7 @@ export function AudioPlayerBar({
   return (
     <div
       data-chrome-hidden={isChromeHidden && !expanded ? 'true' : 'false'}
-      className={`fixed inset-x-3 bottom-[74px] z-40 mx-auto max-w-3xl transition-all duration-300 ease-out will-change-transform lg:bottom-4 ${
+      className={`fixed inset-x-3 bottom-[calc(74px+var(--safe-bottom))] z-40 mx-auto max-w-3xl transition-all duration-300 ease-out will-change-transform lg:bottom-4 ${
         isChromeHidden && !expanded
           ? 'pointer-events-none translate-y-[220%] opacity-0'
           : 'translate-y-0 opacity-100'

@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Bookmark, BookOpen, Globe, Headphones } from 'lucide-react';
+import { Bookmark, BookOpen, ChevronRight, Clock, Compass, Globe, Headphones } from 'lucide-react';
 import type { MobileBackgroundSyncController } from '../hooks/useMobileBackgroundSync';
 import type { BookCategory, LanguageCode, LawBook } from '../types/library';
 import { getLocalizedText, searchLibrary } from '../utils/libraryLogic';
 import type { CompletedChapterRecord, QuizContextTarget } from '../utils/legalQuiz';
+import { estimateChapterReadingTime } from '../utils/readingTime';
 import { BookCover } from './BookCover';
 import { LegalFlashcardsDeck } from './LegalFlashcardsDeck';
 import { OttLibraryExplorer, type OttFocusTarget } from './OttLibraryExplorer';
@@ -24,6 +25,7 @@ interface LibraryViewProps {
   onToggleFollowBook: (bookId: string) => void;
   onOpenReader: (bookId: string, chapterId: string, clauseId?: string) => void;
   onPlayChapterAudio: (bookId: string, chapterId: string, startClauseIndex?: number) => void;
+  onOpenWelcomeTour?: (initialStepIndex?: number) => void;
 }
 
 const CATEGORY_TABS: { id: Exclude<BookCategory, 'custom'> | 'all'; label: string }[] = [
@@ -50,6 +52,7 @@ export function LibraryView({
   onToggleFollowBook,
   onOpenReader,
   onPlayChapterAudio,
+  onOpenWelcomeTour,
 }: LibraryViewProps) {
   const [libraryMode, setLibraryMode] = useState<'ott' | 'shelf'>('ott');
   const [category, setCategory] = useState<Exclude<BookCategory, 'custom'> | 'all'>('all');
@@ -90,41 +93,54 @@ export function LibraryView({
           </h1>
         </div>
 
-        <div
-          role="tablist"
-          aria-label="Library view mode"
-          className="grid w-full grid-cols-2 gap-1 rounded-xl border border-slate-200 bg-white p-1 dark:border-slate-800 dark:bg-[#121620] sm:inline-flex sm:w-auto"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={libraryMode === 'ott'}
-            onClick={() => setLibraryMode('ott')}
-            className={`inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-bold transition cursor-pointer whitespace-nowrap sm:px-3.5 ${
-              libraryMode === 'ott'
-                ? 'bg-[#0C1018] text-white dark:bg-[#2563EB]'
-                : 'text-slate-600 hover:text-slate-950 dark:text-slate-300 dark:hover:text-white'
-            }`}
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenWelcomeTour && (
+            <button
+              type="button"
+              onClick={() => onOpenWelcomeTour(1)}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 transition hover:border-blue-300 hover:text-blue-700 dark:border-slate-800 dark:bg-[#121620] dark:text-slate-300 dark:hover:text-white cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Compass className="h-3.5 w-3.5 shrink-0 text-blue-600 dark:text-blue-400" />
+              Library Tour
+            </button>
+          )}
+
+          <div
+            role="tablist"
+            aria-label="Library view mode"
+            className="grid w-full grid-cols-2 gap-1 rounded-xl border border-slate-200 bg-white p-1 dark:border-slate-800 dark:bg-[#121620] sm:inline-flex sm:w-auto"
           >
-            <Globe className="h-3.5 w-3.5 shrink-0" />
-            <span className="sm:hidden">Books &amp; Audio</span>
-            <span className="hidden sm:inline">Books &amp; Structures</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={libraryMode === 'shelf'}
-            onClick={() => setLibraryMode('shelf')}
-            className={`inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-bold transition cursor-pointer whitespace-nowrap sm:px-3.5 ${
-              libraryMode === 'shelf'
-                ? 'bg-[#0C1018] text-white dark:bg-[#2563EB]'
-                : 'text-slate-600 hover:text-slate-950 dark:text-slate-300 dark:hover:text-white'
-            }`}
-          >
-            <BookOpen className="h-3.5 w-3.5 shrink-0" />
-            <span className="sm:hidden">Shelf &amp; Quizzes</span>
-            <span className="hidden sm:inline">Study Shelf &amp; Quizzes</span>
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={libraryMode === 'ott'}
+              onClick={() => setLibraryMode('ott')}
+              className={`inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-bold transition cursor-pointer whitespace-nowrap sm:px-3.5 ${
+                libraryMode === 'ott'
+                  ? 'bg-[#0C1018] text-white dark:bg-[#2563EB]'
+                  : 'text-slate-600 hover:text-slate-950 dark:text-slate-300 dark:hover:text-white'
+              }`}
+            >
+              <Globe className="h-3.5 w-3.5 shrink-0" />
+              <span className="sm:hidden">Books &amp; Audio</span>
+              <span className="hidden sm:inline">Books &amp; Structures</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={libraryMode === 'shelf'}
+              onClick={() => setLibraryMode('shelf')}
+              className={`inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-bold transition cursor-pointer whitespace-nowrap sm:px-3.5 ${
+                libraryMode === 'shelf'
+                  ? 'bg-[#0C1018] text-white dark:bg-[#2563EB]'
+                  : 'text-slate-600 hover:text-slate-950 dark:text-slate-300 dark:hover:text-white'
+              }`}
+            >
+              <BookOpen className="h-3.5 w-3.5 shrink-0" />
+              <span className="sm:hidden">Shelf &amp; Quizzes</span>
+              <span className="hidden sm:inline">Study Shelf &amp; Quizzes</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -229,13 +245,48 @@ export function LibraryView({
                     <p className="mt-1 line-clamp-2 break-words text-xs leading-relaxed text-slate-600 dark:text-slate-400">
                       {getLocalizedText(book.subtitle, language)}
                     </p>
-                    <p className="mt-2 font-mono text-[10px] text-slate-500 dark:text-slate-400 sm:text-[11px]">
+                    <p className="mt-2 font-mono text-[10px] tabular-nums text-slate-500 dark:text-slate-400 sm:text-[11px]">
                       {book.chapters.length} ch · {totalClauses} sections · {totalMinutes}m audio
                     </p>
                   </div>
                 </div>
 
-                <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 dark:border-slate-800/80">
+                {/* Chapter Cards with 200 WPM Estimated Time to Read */}
+                {book.chapters.length > 0 && (
+                  <div className="mt-3.5 space-y-2 border-t border-slate-100 pt-3 dark:border-slate-800/80">
+                    {book.chapters.map((ch) => {
+                      const readEstimate = estimateChapterReadingTime(ch, language);
+                      return (
+                        <button
+                          key={ch.id}
+                          type="button"
+                          onClick={() => onOpenReader(book.id, ch.id)}
+                          className="flex min-h-[48px] w-full items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2 text-left transition hover:border-blue-400 hover:bg-blue-50/40 dark:border-slate-800 dark:bg-[#0D111A] dark:hover:border-blue-500/50 cursor-pointer"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-bold text-slate-900 dark:text-white">
+                              {ch.number} · {getLocalizedText(ch.title, language)}
+                            </p>
+                            <p
+                              data-chapter-read-minutes={readEstimate.minutes}
+                              className="mt-0.5 flex items-center gap-1.5 font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400"
+                            >
+                              <Clock className="h-3 w-3 shrink-0 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                              <span>{readEstimate.label}</span>
+                              <span aria-hidden="true">·</span>
+                              <span>
+                                {ch.clauses.length} section{ch.clauses.length === 1 ? '' : 's'}
+                              </span>
+                            </p>
+                          </div>
+                          <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 dark:border-slate-800/80">
                   <button
                     type="button"
                     onClick={() => onToggleFollowBook(book.id)}

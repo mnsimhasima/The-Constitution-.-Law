@@ -1,12 +1,14 @@
 import type { User } from 'firebase/auth';
 import {
   ArrowLeft,
+  Bell,
   BookOpen,
   CheckCircle2,
   FileAudio,
   FileCheck2,
   FileText,
   History,
+  Layers,
   LayoutDashboard,
   LifeBuoy,
   LogIn,
@@ -16,6 +18,7 @@ import {
   Scale,
   Settings,
   Shield,
+  Sparkles,
   Upload,
   Users,
   X,
@@ -32,7 +35,9 @@ import { AdminBulkImportPanel } from './AdminBulkImportPanel';
 import { AdminContentPanel } from './AdminContentPanel';
 import { AdminGovernancePanel } from './AdminGovernancePanel';
 import { AdminOverviewPanel } from './AdminOverviewPanel';
+import { AdminPlansPanel } from './AdminPlansPanel';
 import { AdminReviewPanel } from './AdminReviewPanel';
+import { AdminSpotlightPanel } from './AdminSpotlightPanel';
 import { AdminUsersSecurityPanel } from './AdminUsersSecurityPanel';
 import { BooksAndStructuresPanel } from './BooksAndStructuresPanel';
 
@@ -78,6 +83,7 @@ export function AdminDashboard({
 
   const [activeSection, setActiveSection] = useState<AdminSectionId>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
 
   // If role switches to one that cannot access current section, gracefully return to overview
   useEffect(() => {
@@ -100,6 +106,7 @@ export function AdminDashboard({
   );
 
   const pendingReviewsCount = store.cmsBooks.filter((b) => b.status === 'pending_review').length;
+  const pendingPlanReviewsCount = store.cmsPlans.filter((p) => p.status === 'in_review').length;
   const openTicketsCount = store.supportTickets.filter((t) => t.status !== 'resolved').length;
 
   const navGroups: SidebarNavGroup[] = [
@@ -110,6 +117,18 @@ export function AdminDashboard({
     {
       label: 'Content',
       items: [
+        {
+          id: 'daily-spotlight',
+          label: 'Daily Spotlight',
+          icon: Sparkles,
+          badge: store.unreadCmsNotificationCount,
+        },
+        {
+          id: 'plans-cms',
+          label: 'Plans & Categories',
+          icon: Layers,
+          badge: pendingPlanReviewsCount,
+        },
         { id: 'books', label: 'Books & Structures', icon: BookOpen },
         { id: 'verses', label: 'Verses & Meaning', icon: FileText },
         { id: 'audio', label: 'Audio Library', icon: FileAudio },
@@ -282,6 +301,77 @@ export function AdminDashboard({
           </div>
 
           <div className="flex shrink-0 items-center gap-2.5">
+            {/* CMS Midnight / Morning Daily Spotlight Notifications */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setNotificationsOpen((prev) => !prev)}
+                aria-label="Open CMS reminder notifications"
+                className="relative flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                <Bell className="h-4 w-4" />
+                {store.unreadCmsNotificationCount > 0 && (
+                  <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-md bg-blue-600 px-1 font-mono text-[9px] font-bold tabular-nums text-white">
+                    {store.unreadCmsNotificationCount}
+                  </span>
+                )}
+              </button>
+
+              {notificationsOpen && (
+                <div className="absolute right-0 z-50 mt-2 w-80 max-w-[90vw] rounded-xl border border-slate-200 bg-white p-3 shadow-xl">
+                  <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                    <span className="text-xs font-bold text-slate-950">
+                      CMS Daily Reminders
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void store.markAllCmsNotificationsRead()}
+                      className="text-[11px] font-semibold text-blue-600 hover:underline cursor-pointer"
+                    >
+                      Mark all read
+                    </button>
+                  </div>
+                  <div className="mt-2 max-h-72 space-y-2 overflow-y-auto">
+                    {store.cmsNotifications.length === 0 ? (
+                      <p className="py-4 text-center text-xs text-slate-500">
+                        No scheduled reminders yet.
+                      </p>
+                    ) : (
+                      store.cmsNotifications.slice(0, 8).map((notif) => (
+                        <button
+                          key={notif.id}
+                          type="button"
+                          onClick={() => {
+                            void store.markCmsNotificationRead(notif.id);
+                            setActiveSection('daily-spotlight');
+                            setNotificationsOpen(false);
+                          }}
+                          className={`w-full rounded-lg border p-2.5 text-left transition cursor-pointer ${
+                            notif.isRead
+                              ? 'border-slate-100 bg-white hover:bg-slate-50'
+                              : 'border-blue-200 bg-blue-50/70 hover:bg-blue-50'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono text-[10px] font-bold text-blue-700 tabular-nums">
+                              {notif.scheduledSlot} · {notif.triggerDate}
+                            </span>
+                            {!notif.isRead && (
+                              <span className="text-[10px] font-bold text-blue-600">New</span>
+                            )}
+                          </div>
+                          <p className="mt-0.5 text-xs font-bold text-slate-950">{notif.title}</p>
+                          <p className="mt-0.5 line-clamp-2 text-[11px] text-slate-600">
+                            {notif.message}
+                          </p>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
             {/* Role Perspective Switcher (for Owner Admin or local RBAC inspection) */}
             {canSwitchPreviewRole && (
               <div className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1">
@@ -365,6 +455,38 @@ export function AdminDashboard({
                   communityPosts={store.communityPosts}
                   auditLogs={store.auditLogs}
                   onNavigate={setActiveSection}
+                />
+              )}
+
+              {activeSection === 'daily-spotlight' && (
+                <AdminSpotlightPanel
+                  activeRole={activeRole}
+                  actor={actor}
+                  cmsBooks={store.cmsBooks}
+                  spotlights={store.spotlights}
+                  todaySpotlight={store.todaySpotlight}
+                  cmsNotifications={store.cmsNotifications}
+                  onSaveSpotlight={store.saveSpotlight}
+                  onDeleteSpotlight={store.deleteSpotlight}
+                  onUploadMedia={store.uploadSpotlightMedia}
+                  onTriggerReminder={store.triggerDailySpotlightReminder}
+                />
+              )}
+
+              {activeSection === 'plans-cms' && (
+                <AdminPlansPanel
+                  activeRole={activeRole}
+                  actor={actor}
+                  cmsBooks={store.cmsBooks}
+                  categories={store.planCategories}
+                  plans={store.cmsPlans}
+                  onSaveCategory={store.savePlanCategory}
+                  onReorderCategories={store.reorderPlanCategories}
+                  onDeleteCategory={store.deletePlanCategory}
+                  onSavePlan={store.saveStudyPlan}
+                  onReviewPlan={store.reviewStudyPlan}
+                  onDeletePlan={store.deleteStudyPlan}
+                  onUploadMedia={store.uploadPlanMedia}
                 />
               )}
 

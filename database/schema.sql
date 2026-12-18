@@ -1,6 +1,6 @@
 -- =============================================================================
 -- CONSTITUTION & LAW — UNIFIED SUPABASE POSTGRESQL + S3 DATABASE SCHEMA
--- Single Source of Truth migrated from Firebase Firestore to Supabase:
+-- Single Source of Truth:
 --   1. master_books           (Parent grouping — Constitutional, General Law, Biography)
 --   2. book_editions          (Manually authored language variants — zero auto-translation)
 --   3. content_nodes          (Single unified hierarchical table for Chapters, Articles,
@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS master_books (
   enactment_year    VARCHAR(32)         NOT NULL DEFAULT '1950',
   cover_image_url   TEXT,
   cover_tone        VARCHAR(32)         NOT NULL DEFAULT 'cobalt',
+  audio_url         TEXT,               -- Optional master book overview/trailer S3 audio URL
   glossary_json     JSONB               NOT NULL DEFAULT '[]'::jsonb,
 
   -- Inline Sync & Versioning Metadata
@@ -97,6 +98,7 @@ CREATE TABLE IF NOT EXISTS book_editions (
   title                  VARCHAR(260)       NOT NULL,
   subtitle               VARCHAR(400)       NOT NULL DEFAULT '',
   description            TEXT               NOT NULL DEFAULT '',
+  audio_url              TEXT,              -- Primary 1-to-1 Supabase S3 edition overview audio URL
   description_audio_url  TEXT,              -- 1-to-1 Supabase S3 Book Overview audio URL
   cover_image_url        TEXT,
   narrator_name          VARCHAR(140)       NOT NULL DEFAULT '',
@@ -139,6 +141,7 @@ CREATE TABLE IF NOT EXISTS content_nodes (
   estimated_minutes      INTEGER           NOT NULL DEFAULT 5,
 
   -- Strictly 1-to-1 Bound Supabase S3 Manual Audio URLs (Zero AI TTS)
+  audio_url              TEXT,
   overview_audio_url     TEXT,
   definition_audio_url   TEXT,
   purpose_audio_url      TEXT,
@@ -196,7 +199,7 @@ CREATE INDEX IF NOT EXISTS idx_audio_assets_entity
   ON audio_assets (entity_type, entity_id, is_deleted);
 
 -- -----------------------------------------------------------------------------
--- 6. PER-NODE CONTENT AUDIO METADATA (Replaces Firestore contentAudioMetadata)
+-- 6. PER-NODE CONTENT AUDIO METADATA (1-to-1 S3 Audio Bindings)
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS content_audio_metadata (
   id                  TEXT PRIMARY KEY,
@@ -232,7 +235,7 @@ CREATE INDEX IF NOT EXISTS idx_content_audio_metadata_node
   ON content_audio_metadata (content_node_id, block_role, language);
 
 -- -----------------------------------------------------------------------------
--- 7. CMS & OPERATIONS TABLES (Migrated from Firestore Collections to Supabase)
+-- 7. CMS & OPERATIONS TABLES (Supabase PostgreSQL)
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS cms_books (
   id                 TEXT PRIMARY KEY,
@@ -369,7 +372,7 @@ CREATE TABLE IF NOT EXISTS system_settings (
 );
 
 -- -----------------------------------------------------------------------------
--- 8. READER PRIVATE SYNC TABLES (Migrated from Firestore /users/{uid}/*)
+-- 8. READER PRIVATE SYNC TABLES (Supabase PostgreSQL)
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS user_profiles (
   uid                    TEXT PRIMARY KEY,
@@ -488,3 +491,269 @@ CREATE POLICY "public_read_cms_books" ON cms_books
 DROP POLICY IF EXISTS "public_read_community_posts" ON community_posts;
 CREATE POLICY "public_read_community_posts" ON community_posts
   FOR SELECT USING (moderation_status = 'approved');
+
+-- -----------------------------------------------------------------------------
+-- 10. DAILY CONSTITUTION SPOTLIGHT, SCROLLABLE FRAMES & CMS NOTIFICATIONS
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS daily_spotlights (
+  id                   TEXT PRIMARY KEY,
+  spotlight_date       DATE               NOT NULL,
+  title                VARCHAR(240)       NOT NULL,
+  subtitle             VARCHAR(400)       NOT NULL DEFAULT '',
+  article_number       VARCHAR(80)        NOT NULL DEFAULT '',
+  book_id              TEXT               NOT NULL DEFAULT 'constitution-india',
+  chapter_id           TEXT               NOT NULL DEFAULT 'ind-preamble-rights',
+  clause_id            TEXT               NOT NULL DEFAULT 'ind-art-21',
+  cover_image_url      TEXT,
+  status               publication_status NOT NULL DEFAULT 'published',
+  auto_render_daily    BOOLEAN            NOT NULL DEFAULT TRUE,
+  notify_time_midnight BOOLEAN            NOT NULL DEFAULT TRUE,
+  notify_time_morning  BOOLEAN            NOT NULL DEFAULT TRUE,
+  version_number       INTEGER            NOT NULL DEFAULT 1,
+  is_deleted           BOOLEAN            NOT NULL DEFAULT FALSE,
+  created_by_email     VARCHAR(180)       NOT NULL DEFAULT '',
+  created_at           TIMESTAMPTZ        NOT NULL DEFAULT NOW(),
+  updated_at           TIMESTAMPTZ        NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_daily_spotlights_date_status
+  ON daily_spotlights (spotlight_date DESC, status, is_deleted);
+
+CREATE TABLE IF NOT EXISTS spotlight_frames (
+  id              TEXT PRIMARY KEY,
+  spotlight_id    TEXT         NOT NULL REFERENCES daily_spotlights(id) ON DELETE CASCADE,
+  frame_order     INTEGER      NOT NULL DEFAULT 1,
+  frame_type      VARCHAR(32)  NOT NULL,
+  kicker          VARCHAR(140) NOT NULL DEFAULT '',
+  title           VARCHAR(240) NOT NULL,
+  body_text       TEXT         NOT NULL DEFAULT '',
+  action_do_now   TEXT         NOT NULL DEFAULT '',
+  action_can_do   TEXT         NOT NULL DEFAULT '',
+  action_will_do  TEXT         NOT NULL DEFAULT '',
+  current_context TEXT         NOT NULL DEFAULT '',
+  media_url       TEXT,
+  media_mime_type VARCHAR(64)  NOT NULL DEFAULT '',
+  audio_url       TEXT,
+  duration_sec    INTEGER      NOT NULL DEFAULT 0,
+  version_number  INTEGER      NOT NULL DEFAULT 1,
+  is_deleted      BOOLEAN      NOT NULL DEFAULT FALSE,
+  created_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+  updated_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_spotlight_frames_order
+  ON spotlight_frames (spotlight_id, frame_order, is_deleted);
+
+CREATE TABLE IF NOT EXISTS cms_notifications (
+  id                TEXT PRIMARY KEY,
+  notification_type VARCHAR(48)  NOT NULL DEFAULT 'spotlight_midnight',
+  title             VARCHAR(200) NOT NULL,
+  message           TEXT         NOT NULL,
+  scheduled_slot    VARCHAR(16)  NOT NULL DEFAULT '00:00',
+  trigger_date      DATE         NOT NULL,
+  target_section    VARCHAR(48)  NOT NULL DEFAULT 'daily-spotlight',
+  spotlight_id      TEXT         NOT NULL DEFAULT '',
+  is_read           BOOLEAN      NOT NULL DEFAULT FALSE,
+  created_at        TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_cms_notifications_date_read
+  ON cms_notifications (trigger_date DESC, is_read, created_at DESC);
+
+ALTER TABLE daily_spotlights ENABLE ROW LEVEL SECURITY;
+ALTER TABLE spotlight_frames ENABLE ROW LEVEL SECURITY;
+ALTER TABLE cms_notifications ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "public_read_daily_spotlights" ON daily_spotlights;
+CREATE POLICY "public_read_daily_spotlights" ON daily_spotlights
+  FOR SELECT USING (is_deleted = FALSE AND status = 'published');
+
+DROP POLICY IF EXISTS "public_read_spotlight_frames" ON spotlight_frames;
+CREATE POLICY "public_read_spotlight_frames" ON spotlight_frames
+  FOR SELECT USING (
+    is_deleted = FALSE
+    AND EXISTS (
+      SELECT 1 FROM daily_spotlights ds
+      WHERE ds.id = spotlight_frames.spotlight_id
+        AND ds.is_deleted = FALSE
+        AND ds.status = 'published'
+    )
+  );
+
+-- -----------------------------------------------------------------------------
+-- 11. DYNAMIC PLANS, 2-LEVEL CATEGORIES, VIDEO COMMENTARY & USER PROGRESS
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS plan_categories (
+  id              TEXT PRIMARY KEY,
+  parent_id       TEXT         REFERENCES plan_categories(id) ON DELETE CASCADE,
+  name            VARCHAR(120) NOT NULL,
+  slug            VARCHAR(140) NOT NULL,
+  description     TEXT         NOT NULL DEFAULT '',
+  color_token     VARCHAR(32)  NOT NULL DEFAULT 'cobalt',
+  icon_name       VARCHAR(48)  NOT NULL DEFAULT 'book',
+  cover_image_url TEXT,
+  display_order   INTEGER      NOT NULL DEFAULT 1,
+  is_active       BOOLEAN      NOT NULL DEFAULT TRUE,
+  version_number  INTEGER      NOT NULL DEFAULT 1,
+  is_deleted      BOOLEAN      NOT NULL DEFAULT FALSE,
+  created_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+  updated_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_categories_parent_order
+  ON plan_categories (parent_id, display_order, is_active, is_deleted);
+
+CREATE TABLE IF NOT EXISTS plans (
+  id                TEXT PRIMARY KEY,
+  slug              VARCHAR(160) NOT NULL UNIQUE,
+  title             VARCHAR(240) NOT NULL,
+  subtitle          VARCHAR(400) NOT NULL DEFAULT '',
+  description       TEXT         NOT NULL DEFAULT '',
+  category_ids      JSONB        NOT NULL DEFAULT '[]'::jsonb,
+  sub_category_ids  JSONB        NOT NULL DEFAULT '[]'::jsonb,
+  duration_days     INTEGER      NOT NULL DEFAULT 1,
+  cover_image_url   TEXT,
+  intro_video_url   TEXT,
+  has_video         BOOLEAN      NOT NULL DEFAULT FALSE,
+  has_audio         BOOLEAN      NOT NULL DEFAULT FALSE,
+  author_name       VARCHAR(160) NOT NULL DEFAULT '',
+  author_role       VARCHAR(160) NOT NULL DEFAULT '',
+  author_bio        TEXT         NOT NULL DEFAULT '',
+  featured_rank     INTEGER      NOT NULL DEFAULT 0,
+  completion_count  INTEGER      NOT NULL DEFAULT 0,
+  status            VARCHAR(32)  NOT NULL DEFAULT 'published',
+  review_notes      TEXT         NOT NULL DEFAULT '',
+  reviewed_by_email VARCHAR(180) NOT NULL DEFAULT '',
+  created_by_uid    VARCHAR(128) NOT NULL DEFAULT 'seed-admin',
+  created_by_email  VARCHAR(180) NOT NULL DEFAULT '',
+  version_number    INTEGER      NOT NULL DEFAULT 1,
+  is_deleted        BOOLEAN      NOT NULL DEFAULT FALSE,
+  created_at        TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+  updated_at        TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_plans_status_featured
+  ON plans (status, featured_rank, is_deleted);
+
+CREATE TABLE IF NOT EXISTS plan_days (
+  id                    TEXT PRIMARY KEY,
+  plan_id               TEXT         NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+  day_number            INTEGER      NOT NULL,
+  title                 VARCHAR(240) NOT NULL,
+  subtitle              VARCHAR(400) NOT NULL DEFAULT '',
+  commentary_text       TEXT         NOT NULL DEFAULT '',
+  explanation_video_url TEXT,
+  video_duration_sec    INTEGER      NOT NULL DEFAULT 0,
+  audio_url             TEXT,
+  author_note           TEXT         NOT NULL DEFAULT '',
+  estimated_minutes     INTEGER      NOT NULL DEFAULT 5,
+  version_number        INTEGER      NOT NULL DEFAULT 1,
+  is_deleted            BOOLEAN      NOT NULL DEFAULT FALSE,
+  created_at            TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+  updated_at            TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_days_plan_number
+  ON plan_days (plan_id, day_number, is_deleted);
+
+CREATE TABLE IF NOT EXISTS plan_day_items (
+  id               TEXT PRIMARY KEY,
+  plan_day_id      TEXT         NOT NULL REFERENCES plan_days(id) ON DELETE CASCADE,
+  plan_id          TEXT         NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+  item_order       INTEGER      NOT NULL DEFAULT 1,
+  item_type        VARCHAR(32)  NOT NULL DEFAULT 'constitution_article',
+  title            VARCHAR(240) NOT NULL,
+  subtitle         VARCHAR(320) NOT NULL DEFAULT '',
+  book_id          TEXT         NOT NULL DEFAULT '',
+  chapter_id       TEXT         NOT NULL DEFAULT '',
+  clause_id        TEXT         NOT NULL DEFAULT '',
+  article_ref      VARCHAR(120) NOT NULL DEFAULT '',
+  case_name        VARCHAR(240) NOT NULL DEFAULT '',
+  legal_sections   VARCHAR(240) NOT NULL DEFAULT '',
+  previous_context TEXT         NOT NULL DEFAULT '',
+  legal_issues     TEXT         NOT NULL DEFAULT '',
+  resolution       TEXT         NOT NULL DEFAULT '',
+  reading_text     TEXT         NOT NULL DEFAULT '',
+  video_url        TEXT,
+  audio_url        TEXT,
+  duration_minutes INTEGER      NOT NULL DEFAULT 3,
+  is_deleted       BOOLEAN      NOT NULL DEFAULT FALSE,
+  created_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+  updated_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_day_items_day_order
+  ON plan_day_items (plan_day_id, item_order, is_deleted);
+
+CREATE TABLE IF NOT EXISTS user_plan_subscriptions (
+  id                 TEXT PRIMARY KEY,
+  user_id            TEXT         NOT NULL,
+  plan_id            TEXT         NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+  study_mode         VARCHAR(16)  NOT NULL DEFAULT 'solo',
+  visible_to_friends BOOLEAN      NOT NULL DEFAULT FALSE,
+  is_saved           BOOLEAN      NOT NULL DEFAULT FALSE,
+  status             VARCHAR(24)  NOT NULL DEFAULT 'active',
+  started_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+  completed_at       TIMESTAMPTZ,
+  rating             INTEGER,
+  review_text        TEXT         NOT NULL DEFAULT '',
+  updated_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+  CONSTRAINT uq_user_plan_subscription UNIQUE (user_id, plan_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_plan_subscriptions_user
+  ON user_plan_subscriptions (user_id, status);
+
+CREATE TABLE IF NOT EXISTS user_plan_progress (
+  id               TEXT PRIMARY KEY,
+  user_id          TEXT        NOT NULL,
+  plan_id          TEXT        NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+  plan_day_id      TEXT        NOT NULL REFERENCES plan_days(id) ON DELETE CASCADE,
+  plan_day_item_id TEXT        NOT NULL,
+  is_completed     BOOLEAN     NOT NULL DEFAULT TRUE,
+  completed_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT uq_user_plan_item_progress UNIQUE (user_id, plan_day_id, plan_day_item_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_plan_progress_user_plan
+  ON user_plan_progress (user_id, plan_id);
+
+ALTER TABLE plan_categories ENABLE ROW LEVEL SECURITY;
+ALTER TABLE plans ENABLE ROW LEVEL SECURITY;
+ALTER TABLE plan_days ENABLE ROW LEVEL SECURITY;
+ALTER TABLE plan_day_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE user_plan_subscriptions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE user_plan_progress ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "public_read_plan_categories" ON plan_categories;
+CREATE POLICY "public_read_plan_categories" ON plan_categories
+  FOR SELECT USING (is_deleted = FALSE AND is_active = TRUE);
+
+DROP POLICY IF EXISTS "public_read_plans" ON plans;
+CREATE POLICY "public_read_plans" ON plans
+  FOR SELECT USING (is_deleted = FALSE AND status = 'published');
+
+DROP POLICY IF EXISTS "public_read_plan_days" ON plan_days;
+CREATE POLICY "public_read_plan_days" ON plan_days
+  FOR SELECT USING (
+    is_deleted = FALSE
+    AND EXISTS (
+      SELECT 1 FROM plans p
+      WHERE p.id = plan_days.plan_id
+        AND p.is_deleted = FALSE
+        AND p.status = 'published'
+    )
+  );
+
+DROP POLICY IF EXISTS "public_read_plan_day_items" ON plan_day_items;
+CREATE POLICY "public_read_plan_day_items" ON plan_day_items
+  FOR SELECT USING (
+    is_deleted = FALSE
+    AND EXISTS (
+      SELECT 1 FROM plans p
+      WHERE p.id = plan_day_items.plan_id
+        AND p.is_deleted = FALSE
+        AND p.status = 'published'
+    )
+  );
+

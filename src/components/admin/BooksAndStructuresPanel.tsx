@@ -51,9 +51,9 @@ interface BooksAndStructuresPanelProps {
   isFirebaseSignedIn?: boolean;
   contentAudioMetadata?: ContentAudioMetadataRecord[];
   onUpsertContentAudio?: (
-    input: Omit<ContentAudioMetadataRecord, 'createdAt' | 'updatedAt' | 'firestoreSynced'>,
+    input: Omit<ContentAudioMetadataRecord, 'createdAt' | 'updatedAt' | 'supabaseSynced'>,
     actor: StaffActor
-  ) => Promise<{ record: ContentAudioMetadataRecord; firestoreSynced: boolean; error?: string }>;
+  ) => Promise<{ record: ContentAudioMetadataRecord; supabaseSynced: boolean; error?: string }>;
 }
 
 interface StructureFieldCopy {
@@ -180,7 +180,7 @@ interface DraftUnitRow {
 function ManualAudioUploadSlot({
   label,
   currentUrl,
-  firestoreRecord,
+  supabaseRecord,
   isFirebaseSignedIn,
   disabled,
   uploading,
@@ -188,7 +188,7 @@ function ManualAudioUploadSlot({
 }: {
   label: string;
   currentUrl?: string;
-  firestoreRecord?: ContentAudioMetadataRecord;
+  supabaseRecord?: ContentAudioMetadataRecord;
   isFirebaseSignedIn?: boolean;
   disabled: boolean;
   uploading: boolean;
@@ -243,18 +243,18 @@ function ManualAudioUploadSlot({
       {currentUrl && (
         <audio controls preload="none" src={currentUrl} className="mt-2.5 h-8 w-full" />
       )}
-      {firestoreRecord && (
+      {supabaseRecord && (
         <div className="mt-2 flex flex-wrap items-center justify-between gap-1 border-t border-slate-200/70 pt-1.5 font-mono text-[10px] text-slate-500">
           <span className="truncate">
-            Supabase S3: content_audio_metadata/{firestoreRecord.id} · {firestoreRecord.fileName} (
-            {firestoreRecord.durationLabel} · {formatAudioFileSize(firestoreRecord.byteSize)})
+            Supabase S3: content_audio_metadata/{supabaseRecord.id} · {supabaseRecord.fileName} (
+            {supabaseRecord.durationLabel} · {formatAudioFileSize(supabaseRecord.byteSize)})
           </span>
           <span
             className={`font-sans font-semibold ${
-              firestoreRecord.firestoreSynced ? 'text-emerald-700' : 'text-amber-700'
+              supabaseRecord.supabaseSynced ? 'text-emerald-700' : 'text-amber-700'
             }`}
           >
-            {firestoreRecord.firestoreSynced
+            {supabaseRecord.supabaseSynced
               ? 'Supabase Synced'
               : isFirebaseSignedIn
                 ? 'Linked'
@@ -1089,7 +1089,7 @@ export function BooksAndStructuresPanel({
             ? 'chapter'
             : activeUnit?.unitType ?? 'article');
 
-      let firestoreNote = '';
+      let syncNote = '';
       if (onUpsertContentAudio) {
         const docId = buildContentAudioDocId('books_structures', entityId, contentRole, langCode);
         const result = await onUpsertContentAudio(
@@ -1122,7 +1122,7 @@ export function BooksAndStructuresPanel({
           },
           actor
         );
-        firestoreNote = result.firestoreSynced
+        syncNote = result.supabaseSynced
           ? ' · Uploaded to Supabase S3 & synced to Supabase DB'
           : ' · Metadata saved locally';
       }
@@ -1131,7 +1131,7 @@ export function BooksAndStructuresPanel({
       await loadMasterBooks();
       setNotice({
         kind: 'ok',
-        text: `Bound "${upload.fileName}" (${upload.durationLabel}) 1-to-1 to ${meta?.nodeNumber ?? entityType}${firestoreNote}.`,
+        text: `Bound "${upload.fileName}" (${upload.durationLabel}) 1-to-1 to ${meta?.nodeNumber ?? entityType}${syncNote}.`,
       });
     } catch (err) {
       setNotice({
@@ -2021,7 +2021,7 @@ export function BooksAndStructuresPanel({
                     <ManualAudioUploadSlot
                       label={`Book Overview Audio (${editionTree.edition.languageName} · ${editionTree.edition.title})`}
                       currentUrl={editionTree.edition.descriptionAudioUrl}
-                      firestoreRecord={
+                      supabaseRecord={
                         findAudioMetadataForNode(contentAudioMetadata, editionTree.edition.id, {
                           blockRole: 'full',
                           language: currentLangCode,
@@ -2198,7 +2198,7 @@ export function BooksAndStructuresPanel({
                         <ManualAudioUploadSlot
                           label={`Chapter Overview Audio (${activeChapter.chapterNumber})`}
                           currentUrl={activeChapter.overviewAudioUrl}
-                          firestoreRecord={
+                          supabaseRecord={
                             findAudioMetadataForNode(contentAudioMetadata, activeChapter.id, {
                               blockRole: 'full',
                               language: currentLangCode,
@@ -2520,7 +2520,7 @@ export function BooksAndStructuresPanel({
                               key={slot.blockRole}
                               label={`${activeUnit.unitNumber} · ${slot.label}`}
                               currentUrl={slot.url}
-                              firestoreRecord={
+                              supabaseRecord={
                                 findAudioMetadataForNode(contentAudioMetadata, activeUnit.id, {
                                   blockRole: mapOttBlockRoleToContentRole(slot.blockRole),
                                   language: currentLangCode,

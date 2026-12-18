@@ -29,7 +29,13 @@ import type {
 } from '../types/ott.ts';
 import { buildSeededGlossaryForMasterBook } from './ottGlossarySeed.ts';
 import { buildDemoAudioUrl, createSeededOttCatalogData } from './ottSeedData.ts';
-import { getSupabaseAdmin, isSupabaseConfigured } from './supabaseClient.ts';
+import {
+  getSupabaseAdmin,
+  isSupabaseConfigured,
+  isSupabaseNetworkError,
+  isSupabaseTemporarilyUnavailable,
+  markSupabaseUnreachable,
+} from './supabaseClient.ts';
 import {
   buildAudioS3Key,
   downloadAudioFromSupabaseS3,
@@ -172,6 +178,7 @@ export class OttCatalogStore {
   private readonly customDbPathProvided: boolean;
   private readonly customAudioDirProvided: boolean;
   private data: OttCatalogDatabase | null = null;
+  private loadPromise: Promise<OttCatalogDatabase> | null = null;
   private writeChain: Promise<void> = Promise.resolve();
 
   constructor(options?: { dbFilePath?: string; audioDir?: string }) {
@@ -186,11 +193,19 @@ export class OttCatalogStore {
   }
 
   private shouldUseSupabaseDb(): boolean {
-    return !this.customDbPathProvided && isSupabaseConfigured();
+    return (
+      !this.customDbPathProvided &&
+      isSupabaseConfigured() &&
+      !isSupabaseTemporarilyUnavailable()
+    );
   }
 
   private shouldUseSupabaseS3(): boolean {
-    return !this.customAudioDirProvided && isSupabaseS3Configured();
+    return (
+      !this.customAudioDirProvided &&
+      isSupabaseS3Configured() &&
+      !isSupabaseTemporarilyUnavailable()
+    );
   }
 
   private async loadFromSupabase(): Promise<OttCatalogDatabase | null> {
@@ -465,6 +480,16 @@ export class OttCatalogStore {
 
   private async ensureLoaded(): Promise<OttCatalogDatabase> {
     if (this.data) return this.data;
+    if (this.loadPromise) return this.loadPromise;
+
+    this.loadPromise = this.loadCatalogInternal().finally(() => {
+      this.loadPromise = null;
+    });
+    return this.loadPromise;
+  }
+
+  private async loadCatalogInternal(): Promise<OttCatalogDatabase> {
+    if (this.data) return this.data;
 
     if (this.shouldUseSupabaseDb()) {
       try {
@@ -478,10 +503,10 @@ export class OttCatalogStore {
         await this.persist();
         return this.data;
       } catch (err) {
-        console.error(
-          'Supabase catalog load failed, falling back to local catalog:',
-          err instanceof Error ? err.message : String(err)
-        );
+        if (isSupabaseNetworkError(err)) {
+          markSupabaseUnreachable();
+        }
+        // Gracefully fall back to local bundled/persisted catalog without crashing or spamming error logs
       }
     }
 
@@ -595,16 +620,27 @@ export class OttCatalogStore {
     if (!this.data) return;
     const dbSnapshot = structuredClone(this.data);
     const jsonSnapshot = JSON.stringify(dbSnapshot, null, 2);
-    this.writeChain = this.writeChain.then(async () => {
-      if (this.shouldUseSupabaseDb()) {
-        await this.persistToSupabase(dbSnapshot);
-        return;
-      }
-      await fs.mkdir(path.dirname(this.dbFilePath), { recursive: true });
-      const tempPath = `${this.dbFilePath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-      await fs.writeFile(tempPath, jsonSnapshot, 'utf-8');
-      await fs.rename(tempPath, this.dbFilePath);
-    });
+    this.writeChain = this.writeChain
+      .catch(() => {
+        // Recover writeChain after any transient failure
+      })
+      .then(async () => {
+        if (this.shouldUseSupabaseDb()) {
+          try {
+            await this.persistToSupabase(dbSnapshot);
+            return;
+          } catch (err) {
+            if (isSupabaseNetworkError(err)) {
+              markSupabaseUnreachable();
+            }
+            // Fall back to atomic local JSON persistence when remote DB is unreachable
+          }
+        }
+        await fs.mkdir(path.dirname(this.dbFilePath), { recursive: true });
+        const tempPath = `${this.dbFilePath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+        await fs.writeFile(tempPath, jsonSnapshot, 'utf-8');
+        await fs.rename(tempPath, this.dbFilePath);
+      });
     await this.writeChain;
   }
 

@@ -24,7 +24,7 @@ test('inferContentNodeType accurately distinguishes articles, sections, and clau
   assert.equal(inferContentNodeType('Clause 39'), 'clause');
 });
 
-test('buildContentAudioDocId generates deterministic Firestore-safe IDs within 128 chars', () => {
+test('buildContentAudioDocId generates deterministic Supabase-safe IDs within 128 chars', () => {
   const id = buildContentAudioDocId(
     'cms_books',
     'rte-sec-3/sub:1',
@@ -80,7 +80,7 @@ test('validateContentAudioFile enforces allowed MIME types and 10MB size ceiling
   assert.equal(oversized.valid, false);
 });
 
-test('sanitizeContentAudioMetadataRecord enforces firebase-blueprint.json boundaries verbatim', () => {
+test('sanitizeContentAudioMetadataRecord enforces Supabase schema boundaries verbatim', () => {
   const sanitized = sanitizeContentAudioMetadataRecord({
     id: 'bad id with spaces!!!',
     contentSource: 'cms_books',

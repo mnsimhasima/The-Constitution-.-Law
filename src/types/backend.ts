@@ -12,6 +12,8 @@ export type AccountStatus = 'active' | 'flagged' | 'suspended';
 
 export type AdminSectionId =
   | 'overview'
+  | 'daily-spotlight'
+  | 'plans-cms'
   | 'books'
   | 'verses'
   | 'audio'
@@ -113,7 +115,7 @@ export interface ContentAudioMetadataRecord {
   uploadedByEmail: string;
   createdAt: string;
   updatedAt: string;
-  firestoreSynced?: boolean;
+  supabaseSynced?: boolean;
 }
 
 export interface StaffRoleRecord {
@@ -224,3 +226,219 @@ export interface CommunityModerationResponse {
   errorMessage?: string;
   reason?: string;
 }
+
+export type SpotlightFrameType =
+  | 'overview'
+  | 'video'
+  | 'long_definition'
+  | 'actual_article'
+  | 'current_situation'
+  | 'custom';
+
+export type DailySpotlightStatus = 'draft' | 'published' | 'archived';
+
+export interface SpotlightFrameRecord {
+  id: string;
+  spotlightId: string;
+  frameOrder: number;
+  frameType: SpotlightFrameType;
+  kicker: string;
+  title: string;
+  bodyText: string;
+  actionDoNow: string;
+  actionCanDo: string;
+  actionWillDo: string;
+  currentContext: string;
+  mediaUrl?: string;
+  mediaMimeType?: string;
+  audioUrl?: string;
+  durationSec: number;
+  versionNumber?: number;
+  isDeleted?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DailySpotlightRecord {
+  id: string;
+  spotlightDate: string;
+  title: string;
+  subtitle: string;
+  articleNumber: string;
+  bookId: string;
+  chapterId: string;
+  clauseId: string;
+  coverImageUrl?: string;
+  status: DailySpotlightStatus;
+  autoRenderDaily: boolean;
+  notifyTimeMidnight: boolean;
+  notifyTimeMorning: boolean;
+  versionNumber: number;
+  isDeleted: boolean;
+  createdByEmail: string;
+  createdAt: string;
+  updatedAt: string;
+  frames: SpotlightFrameRecord[];
+}
+
+export type CmsNotificationType =
+  | 'spotlight_midnight'
+  | 'spotlight_morning'
+  | 'spotlight_autorender'
+  | 'system';
+
+export interface CmsNotificationRecord {
+  id: string;
+  notificationType: CmsNotificationType;
+  title: string;
+  message: string;
+  scheduledSlot: string;
+  triggerDate: string;
+  targetSection: AdminSectionId;
+  spotlightId: string;
+  isRead: boolean;
+  createdAt: string;
+}
+
+export type PlanCategoryColorToken =
+  | 'cobalt'
+  | 'emerald'
+  | 'amber'
+  | 'sapphire'
+  | 'rose'
+  | 'slate';
+
+export interface PlanCategoryRecord {
+  id: string;
+  parentId: string | null;
+  name: string;
+  slug: string;
+  description: string;
+  colorToken: PlanCategoryColorToken;
+  iconName: string;
+  coverImageUrl?: string;
+  displayOrder: number;
+  isActive: boolean;
+  versionNumber: number;
+  isDeleted: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type PlanStatus = 'draft' | 'in_review' | 'published' | 'changes_requested';
+
+export type PlanDayItemType =
+  | 'video_commentary'
+  | 'constitution_article'
+  | 'law_section'
+  | 'ambedkar_book'
+  | 'case_law';
+
+export interface PlanDayItemRecord {
+  id: string;
+  planDayId: string;
+  planId: string;
+  itemOrder: number;
+  itemType: PlanDayItemType;
+  title: string;
+  subtitle: string;
+  bookId: string;
+  chapterId: string;
+  clauseId: string;
+  articleRef: string;
+  caseName: string;
+  legalSections: string;
+  previousContext: string;
+  legalIssues: string;
+  resolution: string;
+  readingText: string;
+  videoUrl?: string;
+  audioUrl?: string;
+  durationMinutes: number;
+  isDeleted: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PlanDayRecord {
+  id: string;
+  planId: string;
+  dayNumber: number;
+  title: string;
+  subtitle: string;
+  commentaryText: string;
+  explanationVideoUrl?: string;
+  videoDurationSec: number;
+  audioUrl?: string;
+  authorNote: string;
+  estimatedMinutes: number;
+  versionNumber: number;
+  isDeleted: boolean;
+  createdAt: string;
+  updatedAt: string;
+  items: PlanDayItemRecord[];
+}
+
+export interface StudyPlanRecord {
+  id: string;
+  slug: string;
+  title: string;
+  subtitle: string;
+  description: string;
+  categoryIds: string[];
+  subCategoryIds: string[];
+  durationDays: number;
+  coverImageUrl?: string;
+  introVideoUrl?: string;
+  hasVideo: boolean;
+  hasAudio: boolean;
+  authorName: string;
+  authorRole: string;
+  authorBio: string;
+  featuredRank: number;
+  completionCount: number;
+  status: PlanStatus;
+  reviewNotes: string;
+  reviewedByEmail: string;
+  createdByUid: string;
+  createdByEmail: string;
+  versionNumber: number;
+  isDeleted: boolean;
+  createdAt: string;
+  updatedAt: string;
+  days: PlanDayRecord[];
+}
+
+export type PlanStudyMode = 'solo' | 'group';
+export type UserPlanStatus = 'active' | 'completed';
+
+export interface UserPlanSubscriptionRecord {
+  id: string;
+  userId: string;
+  planId: string;
+  studyMode: PlanStudyMode;
+  visibleToFriends: boolean;
+  isSaved: boolean;
+  status: UserPlanStatus;
+  startedAt: string;
+  completedAt?: string;
+  rating?: number;
+  reviewText: string;
+  updatedAt: string;
+}
+
+export interface UserPlanProgressRecord {
+  id: string;
+  userId: string;
+  planId: string;
+  planDayId: string;
+  planDayItemId: string;
+  isCompleted: boolean;
+  completedAt: string;
+}
+
+export interface PlansBootstrapPayload {
+  categories: PlanCategoryRecord[];
+  plans: StudyPlanRecord[];
+}
+

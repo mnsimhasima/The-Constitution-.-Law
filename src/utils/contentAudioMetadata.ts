@@ -10,8 +10,8 @@ import type { ClauseAudioAttachment } from '../types/library';
 import type { OttAudioBlockRole } from '../types/ott';
 
 /**
- * Verbatim schema limits synchronized with firebase-blueprint.json (ContentAudioMetadata)
- * and firestore.rules (isValidContentAudioMetadata).
+ * Verbatim schema limits synchronized with Supabase PostgreSQL (`content_audio_metadata`)
+ * and S3 bucket validation rules.
  */
 export const CONTENT_AUDIO_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
 export const MAX_CONTENT_AUDIO_BYTES = 10 * 1024 * 1024; // 10,485,760 bytes
@@ -149,7 +149,7 @@ export function mapOttBlockRoleToContentRole(blockRole: OttAudioBlockRole): Cont
   }
 }
 
-export function sanitizeFirestoreDocId(raw: string, fallback = 'cam'): string {
+export function sanitizeContentDocId(raw: string, fallback = 'cam'): string {
   const cleaned = raw
     .trim()
     .replace(/[^a-zA-Z0-9_-]+/g, '-')
@@ -175,7 +175,7 @@ export function buildContentAudioDocId(
         ? 'ott'
         : 'cms';
   const raw = `cam-${prefix}-${contentNodeId}-${blockRole}-${language}`;
-  return sanitizeFirestoreDocId(raw, `cam-${Date.now().toString(36)}`);
+  return sanitizeContentDocId(raw, `cam-${Date.now().toString(36)}`);
 }
 
 export function formatAudioDurationLabel(seconds: number): string {
@@ -242,14 +242,14 @@ function clampString(value: string, maxLength: number, fallback = ''): string {
 }
 
 /**
- * Guarantees every field matches firebase-blueprint.json & firestore.rules verbatim
- * before persisting to Firestore or local state.
+ * Guarantees every field matches Supabase database column limits and validation rules
+ * before persisting to Supabase PostgreSQL or local state.
  */
 export function sanitizeContentAudioMetadataRecord(
-  input: Omit<ContentAudioMetadataRecord, 'createdAt' | 'updatedAt' | 'firestoreSynced'> & {
+  input: Omit<ContentAudioMetadataRecord, 'createdAt' | 'updatedAt' | 'supabaseSynced'> & {
     createdAt?: string;
     updatedAt?: string;
-    firestoreSynced?: boolean;
+    supabaseSynced?: boolean;
   }
 ): ContentAudioMetadataRecord {
   const nowIso = new Date().toISOString();
@@ -270,11 +270,11 @@ export function sanitizeContentAudioMetadataRecord(
   const mimeType = VALID_MIMES.has(normalizedMime) ? normalizedMime : 'audio/wav';
 
   const contentNodeId = clampString(input.contentNodeId, 128, 'node');
-  const id = sanitizeFirestoreDocId(
+  const id = sanitizeContentDocId(
     input.id || buildContentAudioDocId(contentSource, contentNodeId, blockRole, language),
     buildContentAudioDocId(contentSource, contentNodeId, blockRole, language)
   );
-  const uploadedByUid = sanitizeFirestoreDocId(input.uploadedByUid || 'cms-admin', 'cms-admin');
+  const uploadedByUid = sanitizeContentDocId(input.uploadedByUid || 'cms-admin', 'cms-admin');
 
   const byteSize = Math.min(
     MAX_CONTENT_AUDIO_BYTES,
@@ -318,7 +318,7 @@ export function sanitizeContentAudioMetadataRecord(
     uploadedByEmail: clampString(input.uploadedByEmail ?? '', 180, ''),
     createdAt: input.createdAt ?? nowIso,
     updatedAt: input.updatedAt ?? nowIso,
-    firestoreSynced: input.firestoreSynced,
+    supabaseSynced: input.supabaseSynced,
   };
 }
 

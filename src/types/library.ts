@@ -210,6 +210,7 @@ export interface NotificationItem {
   timeLabel: string;
   unread: boolean;
   targetTab?: AppTab;
+  actionKind?: 'app_update';
 }
 
 export interface CommunityPerson {

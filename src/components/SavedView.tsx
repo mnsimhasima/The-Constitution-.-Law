@@ -30,6 +30,7 @@ import { useState } from 'react';
 import { COMMUNITY_SCHOLARS, INITIAL_READING_PLANS } from '../data/booksData';
 import type { CloudSyncState } from '../hooks/useLibraryStorage';
 import type { MobileBackgroundSyncController } from '../hooks/useMobileBackgroundSync';
+import type { StudyPlanRecord, UserPlanSubscriptionRecord } from '../types/backend';
 import type {
   ActivityItem,
   AudioMode,
@@ -93,6 +94,10 @@ interface SavedViewProps {
   onLogReadingMinutes?: (minutes: number) => void;
   mobileSync?: MobileBackgroundSyncController;
   onOpenOttEdition?: (masterBookId: string, editionId: string) => void;
+  cmsPlans?: StudyPlanRecord[];
+  planSubscriptions?: UserPlanSubscriptionRecord[];
+  onToggleSaveCmsPlan?: (planId: string, isSaved: boolean) => Promise<void>;
+  onOpenPlansTab?: () => void;
 }
 
 type MainHubTab = 'activities' | 'saved' | 'friends' | 'following' | 'donate';
@@ -146,6 +151,10 @@ export function SavedView({
   onLogReadingMinutes,
   mobileSync,
   onOpenOttEdition,
+  cmsPlans = [],
+  planSubscriptions = [],
+  onToggleSaveCmsPlan,
+  onOpenPlansTab,
 }: SavedViewProps) {
   const [activeHubTab, setActiveHubTab] = useState<MainHubTab>('activities');
   const [savedSubTab, setSavedSubTab] = useState<SavedSubTab>('books');
@@ -156,7 +165,13 @@ export function SavedView({
   const highlightList = Object.values(highlights);
   const bookmarkList = Object.values(bookmarks);
   const savedBooks = books.filter((b) => savedBookIds.includes(b.id));
-  const savedPlans = INITIAL_READING_PLANS.filter((p) => savedPlanIds.includes(p.id));
+  const savedCmsPlans = cmsPlans.filter((p) => {
+    const sub = planSubscriptions.find((s) => s.planId === p.id);
+    return Boolean(sub?.isSaved) || savedPlanIds.includes(p.id);
+  });
+  const savedPlans = INITIAL_READING_PLANS.filter(
+    (p) => savedPlanIds.includes(p.id) && !savedCmsPlans.some((cp) => cp.id === p.id)
+  );
 
   const lookupClause = (bookId: string, chapterId: string, clauseId: string) => {
     const book = books.find((b) => b.id === bookId);
@@ -683,16 +698,13 @@ export function SavedView({
 
           {savedSubTab === 'plans' && (
             <div className="grid gap-4 md:grid-cols-2">
-              {savedPlans.length === 0 ? (
+              {savedCmsPlans.length === 0 && savedPlans.length === 0 ? (
                 <div className="rounded-[26px] border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-500 dark:border-slate-700 dark:bg-[#121620] md:col-span-2">
                   No saved plans yet. Save any guided study plan in the Plans tab.
                 </div>
               ) : (
-                savedPlans.map((plan) => {
-                  const stat = calculatePlanProgress(plan, completedPlanDayIds);
-                  const nextDay =
-                    plan.days.find((d) => !completedPlanDayIds.includes(d.id)) ?? plan.days[0];
-                  return (
+                <>
+                  {savedCmsPlans.map((plan) => (
                     <article
                       key={plan.id}
                       className="flex flex-col justify-between rounded-[24px] border border-slate-200/90 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-[#121620]"
@@ -700,11 +712,16 @@ export function SavedView({
                       <div>
                         <div className="flex items-start justify-between gap-2">
                           <span className="font-mono text-[11px] font-bold uppercase tracking-[0.14em] text-blue-600 dark:text-blue-400">
-                            {plan.category} · {stat.completedCount}/{stat.totalCount} Days
+                            {plan.durationDays} Days · {plan.authorName}
                           </span>
                           <button
                             type="button"
-                            onClick={() => onToggleSavedPlan(plan.id)}
+                            onClick={() => {
+                              void onToggleSaveCmsPlan?.(plan.id, false);
+                              if (savedPlanIds.includes(plan.id)) {
+                                onToggleSavedPlan(plan.id, plan.title);
+                              }
+                            }}
                             aria-label="Remove saved plan"
                             className="text-slate-400 hover:text-rose-500 cursor-pointer"
                           >
@@ -712,28 +729,71 @@ export function SavedView({
                           </button>
                         </div>
                         <h3 className="mt-1 font-display text-base font-bold text-slate-950 dark:text-white">
-                          {getLocalizedText(plan.title, language)}
+                          {plan.title}
                         </h3>
-                        <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
-                          <div
-                            className="h-full rounded-full bg-[#2563EB]"
-                            style={{ width: `${Math.max(6, stat.percentage)}%` }}
-                          />
-                        </div>
+                        <p className="mt-1 line-clamp-2 text-xs text-slate-500 dark:text-slate-400">
+                          {plan.subtitle}
+                        </p>
                       </div>
-                      {nextDay && (
+                      {onOpenPlansTab && (
                         <button
                           type="button"
-                          onClick={() => onOpenReader(nextDay.bookId, nextDay.chapterId, nextDay.clauseId)}
+                          onClick={onOpenPlansTab}
                           className="mt-4 inline-flex items-center gap-1.5 text-xs font-bold text-blue-600 hover:underline dark:text-blue-400 cursor-pointer"
                         >
-                          Continue Day {nextDay.dayNumber}
+                          Open in Plans
                           <ArrowRight className="h-3.5 w-3.5" />
                         </button>
                       )}
                     </article>
-                  );
-                })
+                  ))}
+                  {savedPlans.map((plan) => {
+                    const stat = calculatePlanProgress(plan, completedPlanDayIds);
+                    const nextDay =
+                      plan.days.find((d) => !completedPlanDayIds.includes(d.id)) ?? plan.days[0];
+                    return (
+                      <article
+                        key={plan.id}
+                        className="flex flex-col justify-between rounded-[24px] border border-slate-200/90 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-[#121620]"
+                      >
+                        <div>
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="font-mono text-[11px] font-bold uppercase tracking-[0.14em] text-blue-600 dark:text-blue-400">
+                              {plan.category} · {stat.completedCount}/{stat.totalCount} Days
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => onToggleSavedPlan(plan.id)}
+                              aria-label="Remove saved plan"
+                              className="text-slate-400 hover:text-rose-500 cursor-pointer"
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
+                          </div>
+                          <h3 className="mt-1 font-display text-base font-bold text-slate-950 dark:text-white">
+                            {getLocalizedText(plan.title, language)}
+                          </h3>
+                          <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                            <div
+                              className="h-full rounded-full bg-[#2563EB]"
+                              style={{ width: `${Math.max(6, stat.percentage)}%` }}
+                            />
+                          </div>
+                        </div>
+                        {nextDay && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenReader(nextDay.bookId, nextDay.chapterId, nextDay.clauseId)}
+                            className="mt-4 inline-flex items-center gap-1.5 text-xs font-bold text-blue-600 hover:underline dark:text-blue-400 cursor-pointer"
+                          >
+                            Continue Day {nextDay.dayNumber}
+                            <ArrowRight className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </article>
+                    );
+                  })}
+                </>
               )}
             </div>
           )}

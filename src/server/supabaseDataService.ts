@@ -28,7 +28,11 @@ import type {
   LanguageCode,
   LawBook,
 } from '../types/library.ts';
-import { getSupabaseAdmin } from './supabaseClient.ts';
+import {
+  getSupabaseAdmin,
+  isSupabaseNetworkError,
+  markSupabaseUnreachable,
+} from './supabaseClient.ts';
 
 export interface CmsBootstrapPayload {
   cmsBooks: CmsBook[];
@@ -192,22 +196,52 @@ export class SupabaseDataService {
   // CMS BOOTSTRAP & OPERATIONS (Supabase PostgreSQL tables)
   // =========================================================================
 
+  private async buildLocalCmsBootstrap(): Promise<CmsBootstrapPayload> {
+    const local = await this.loadLocal();
+    return {
+      cmsBooks: local.cmsBooks,
+      audioTracks: local.audioTracks,
+      contentAudioMetadata: local.contentAudioMetadata,
+      staffRoles: local.staffRoles,
+      userDirectory: local.userDirectory,
+      communityPosts: local.communityPosts,
+      supportTickets: local.supportTickets,
+      auditLogs: local.auditLogs,
+      sourcesRights: local.sourcesRights,
+      systemSettings: local.systemSettings,
+    };
+  }
+
   async getCmsBootstrap(): Promise<CmsBootstrapPayload> {
     const supabase = this.getClient();
     if (!supabase) {
-      const local = await this.loadLocal();
-      return {
-        cmsBooks: local.cmsBooks,
-        audioTracks: local.audioTracks,
-        contentAudioMetadata: local.contentAudioMetadata,
-        staffRoles: local.staffRoles,
-        userDirectory: local.userDirectory,
-        communityPosts: local.communityPosts,
-        supportTickets: local.supportTickets,
-        auditLogs: local.auditLogs,
-        sourcesRights: local.sourcesRights,
-        systemSettings: local.systemSettings,
-      };
+      return this.buildLocalCmsBootstrap();
+    }
+
+    let results;
+    try {
+      results = await Promise.all([
+        supabase.from('cms_books').select('*').order('updated_at', { ascending: false }),
+        supabase.from('audio_tracks').select('*').order('updated_at', { ascending: false }),
+        supabase.from('content_audio_metadata').select('*').order('updated_at', { ascending: false }),
+        supabase.from('staff_roles').select('*').order('updated_at', { ascending: false }),
+        supabase.from('user_directory').select('*').order('last_login_at', { ascending: false }),
+        supabase.from('community_posts').select('*').order('created_at', { ascending: false }),
+        supabase.from('support_tickets').select('*').order('created_at', { ascending: false }),
+        supabase.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(200),
+        supabase.from('sources_rights').select('*').order('updated_at', { ascending: false }),
+        supabase.from('system_settings').select('*').eq('id', 'global').maybeSingle(),
+      ]);
+    } catch (err) {
+      if (isSupabaseNetworkError(err)) {
+        markSupabaseUnreachable();
+      }
+      return this.buildLocalCmsBootstrap();
+    }
+
+    if (results.some((r) => r.error && isSupabaseNetworkError(r.error))) {
+      markSupabaseUnreachable();
+      return this.buildLocalCmsBootstrap();
     }
 
     const [
@@ -221,18 +255,7 @@ export class SupabaseDataService {
       logsRes,
       rightsRes,
       settingsRes,
-    ] = await Promise.all([
-      supabase.from('cms_books').select('*').order('updated_at', { ascending: false }),
-      supabase.from('audio_tracks').select('*').order('updated_at', { ascending: false }),
-      supabase.from('content_audio_metadata').select('*').order('updated_at', { ascending: false }),
-      supabase.from('staff_roles').select('*').order('updated_at', { ascending: false }),
-      supabase.from('user_directory').select('*').order('last_login_at', { ascending: false }),
-      supabase.from('community_posts').select('*').order('created_at', { ascending: false }),
-      supabase.from('support_tickets').select('*').order('created_at', { ascending: false }),
-      supabase.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(200),
-      supabase.from('sources_rights').select('*').order('updated_at', { ascending: false }),
-      supabase.from('system_settings').select('*').eq('id', 'global').maybeSingle(),
-    ]);
+    ] = results;
 
     const cmsBooks: CmsBook[] = (booksRes.data ?? []).map((r) => ({
       id: r.id,
@@ -301,7 +324,7 @@ export class SupabaseDataService {
       uploadedByEmail: r.uploaded_by_email,
       createdAt: isoOrNow(r.created_at),
       updatedAt: isoOrNow(r.updated_at),
-      firestoreSynced: true,
+      supabaseSynced: true,
     }));
 
     const staffRoles: StaffRoleRecord[] = (rolesRes.data ?? []).map((r) => ({
@@ -499,7 +522,7 @@ export class SupabaseDataService {
       ...record,
       createdAt: record.createdAt || now,
       updatedAt: now,
-      firestoreSynced: true,
+      supabaseSynced: true,
     };
     const supabase = this.getClient();
     if (!supabase) {
@@ -908,49 +931,68 @@ export class SupabaseDataService {
   // READER PRIVATE SYNC (Supabase PostgreSQL user_* tables)
   // =========================================================================
 
+  private async buildLocalUserCloudState(uid: string): Promise<UserCloudStatePayload> {
+    const local = await this.loadLocal();
+    const anns = local.userAnnotations[uid] ?? [];
+    const highlights: Record<string, ClauseHighlight> = {};
+    const bookmarks: Record<string, ClauseBookmark> = {};
+    for (const a of anns) {
+      if (a.kind === 'highlight' && a.color !== 'none') {
+        highlights[a.clauseKey] = {
+          clauseKey: a.clauseKey,
+          bookId: a.bookId,
+          chapterId: a.chapterId,
+          clauseId: a.clauseId,
+          color: a.color,
+          updatedAt: a.updatedAt,
+        };
+      } else if (a.kind === 'bookmark') {
+        bookmarks[a.clauseKey] = {
+          clauseKey: a.clauseKey,
+          bookId: a.bookId,
+          chapterId: a.chapterId,
+          clauseId: a.clauseId,
+          createdAt: a.createdAt,
+        };
+      }
+    }
+    return {
+      profile: local.userProfiles[uid] ?? null,
+      notes: local.userNotes[uid] ?? [],
+      highlights,
+      bookmarks,
+      customBooks: local.userCustomBooks[uid] ?? [],
+    };
+  }
+
   async getUserCloudState(uid: string): Promise<UserCloudStatePayload> {
     if (!isValidRecordId(uid)) throw new Error('Invalid user ID.');
     const supabase = this.getClient();
     if (!supabase) {
-      const local = await this.loadLocal();
-      const anns = local.userAnnotations[uid] ?? [];
-      const highlights: Record<string, ClauseHighlight> = {};
-      const bookmarks: Record<string, ClauseBookmark> = {};
-      for (const a of anns) {
-        if (a.kind === 'highlight' && a.color !== 'none') {
-          highlights[a.clauseKey] = {
-            clauseKey: a.clauseKey,
-            bookId: a.bookId,
-            chapterId: a.chapterId,
-            clauseId: a.clauseId,
-            color: a.color,
-            updatedAt: a.updatedAt,
-          };
-        } else if (a.kind === 'bookmark') {
-          bookmarks[a.clauseKey] = {
-            clauseKey: a.clauseKey,
-            bookId: a.bookId,
-            chapterId: a.chapterId,
-            clauseId: a.clauseId,
-            createdAt: a.createdAt,
-          };
-        }
-      }
-      return {
-        profile: local.userProfiles[uid] ?? null,
-        notes: local.userNotes[uid] ?? [],
-        highlights,
-        bookmarks,
-        customBooks: local.userCustomBooks[uid] ?? [],
-      };
+      return this.buildLocalUserCloudState(uid);
     }
 
-    const [profileRes, notesRes, annsRes, booksRes] = await Promise.all([
-      supabase.from('user_profiles').select('*').eq('uid', uid).maybeSingle(),
-      supabase.from('user_notes').select('*').eq('owner_id', uid).order('updated_at', { ascending: false }),
-      supabase.from('user_annotations').select('*').eq('owner_id', uid),
-      supabase.from('user_custom_books').select('*').eq('owner_id', uid).order('created_at', { ascending: false }),
-    ]);
+    let userResults;
+    try {
+      userResults = await Promise.all([
+        supabase.from('user_profiles').select('*').eq('uid', uid).maybeSingle(),
+        supabase.from('user_notes').select('*').eq('owner_id', uid).order('updated_at', { ascending: false }),
+        supabase.from('user_annotations').select('*').eq('owner_id', uid),
+        supabase.from('user_custom_books').select('*').eq('owner_id', uid).order('created_at', { ascending: false }),
+      ]);
+    } catch (err) {
+      if (isSupabaseNetworkError(err)) {
+        markSupabaseUnreachable();
+      }
+      return this.buildLocalUserCloudState(uid);
+    }
+
+    if (userResults.some((r) => r.error && isSupabaseNetworkError(r.error))) {
+      markSupabaseUnreachable();
+      return this.buildLocalUserCloudState(uid);
+    }
+
+    const [profileRes, notesRes, annsRes, booksRes] = userResults;
 
     const p = profileRes.data;
     const profile: UserCloudProfileRecord | null = p

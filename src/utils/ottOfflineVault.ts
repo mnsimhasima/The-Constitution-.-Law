@@ -7,6 +7,7 @@ import type {
   OttLegalUnit,
   OttMasterBook,
 } from '../types/ott';
+import { synthesizeBrowserWavBlob } from './bundledOttCatalog';
 
 const DB_NAME = 'constitution_law_ott_offline_vault_v1';
 const DB_VERSION = 1;
@@ -229,9 +230,16 @@ export async function downloadEditionToOfflineVault(params: {
   const fetchBlob =
     params.fetchAudioBlob ??
     (async (url: string) => {
-      const resp = await fetch(url);
-      if (!resp.ok) throw new Error(`Audio fetch failed (${resp.status})`);
-      return resp.blob();
+      try {
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error(`Audio fetch failed (${resp.status})`);
+        return await resp.blob();
+      } catch (err) {
+        if (url.includes('/audio/synth-')) {
+          return synthesizeBrowserWavBlob(url, 2.2);
+        }
+        throw err;
+      }
     });
 
   const existing = await vault.getPackage(params.tree.edition.id);

@@ -7,6 +7,13 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
+:root {
+  --safe-top: var(--app-safe-top, env(safe-area-inset-top, 0px));
+  --safe-bottom: var(--app-safe-bottom, env(safe-area-inset-bottom, 0px));
+  --safe-left: var(--app-safe-left, env(safe-area-inset-left, 0px));
+  --safe-right: var(--app-safe-right, env(safe-area-inset-right, 0px));
+}
+
 @layer base {
   html {
     font-family: var(--font-sans);
@@ -70,6 +77,67 @@
   animation-delay: 0.12s;
   animation-duration: 0.84s;
 }
+
+/* Compositor-only Gemini-inspired voice listening pulse & harmonic waveform */
+@keyframes voicePulseRipple {
+  0% {
+    transform: scale(0.82);
+    opacity: 0.68;
+  }
+  70% {
+    transform: scale(1.62);
+    opacity: 0.14;
+  }
+  100% {
+    transform: scale(1.88);
+    opacity: 0;
+  }
+}
+
+@keyframes voiceWaveIdle {
+  0%, 100% {
+    transform: scaleY(0.24);
+    opacity: 0.65;
+  }
+  50% {
+    transform: scaleY(0.95);
+    opacity: 1;
+  }
+}
+
+@keyframes typewriterCaretBlink {
+  0%, 48% {
+    opacity: 1;
+  }
+  52%, 100% {
+    opacity: 0;
+  }
+}
+
+.voice-pulse-ring {
+  animation: voicePulseRipple 1.9s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.voice-pulse-ring-delay-1 {
+  animation-delay: 0.62s;
+}
+
+.voice-pulse-ring-delay-2 {
+  animation-delay: 1.24s;
+}
+
+.voice-wave-bar-animated {
+  transform-origin: center;
+  animation: voiceWaveIdle 0.92s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.typewriter-caret {
+  animation: typewriterCaretBlink 0.8s steps(1, end) infinite;
+  will-change: opacity;
+}
+
 
 /* Compositor-only celebratory animations for Reading Streak maintenance */
 @keyframes streakFlameCelebrate {

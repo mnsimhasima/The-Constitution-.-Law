@@ -11,7 +11,7 @@ export const BOOK_INDEX_STORAGE_KEY = 'constitution_law_cached_book_index_v1';
 
 export type BookIndexSyncStatus = 'idle' | 'syncing' | 'synced' | 'offline' | 'error';
 
-export type BookIndexSyncSource = 'backend' | 'firestore' | 'merged';
+export type BookIndexSyncSource = 'backend' | 'supabase' | 'merged';
 
 export type BookIndexSyncTrigger = 'online-return' | 'initial' | 'visibility' | 'manual';
 

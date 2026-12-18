@@ -63,9 +63,9 @@ interface AdminContentPanelProps {
   onUpsertClause: (bookId: string, chapterId: string, clause: Clause, actor: StaffActor) => void;
   onDeleteClause: (bookId: string, chapterId: string, clauseId: string, actor: StaffActor) => void;
   onUpsertContentAudio: (
-    input: Omit<ContentAudioMetadataRecord, 'createdAt' | 'updatedAt' | 'firestoreSynced'>,
+    input: Omit<ContentAudioMetadataRecord, 'createdAt' | 'updatedAt' | 'supabaseSynced'>,
     actor: StaffActor
-  ) => Promise<{ record: ContentAudioMetadataRecord; firestoreSynced: boolean; error?: string }>;
+  ) => Promise<{ record: ContentAudioMetadataRecord; supabaseSynced: boolean; error?: string }>;
   onDeleteContentAudio: (audioId: string, actor: StaffActor) => Promise<void>;
   onUpdateContentAudioStatus: (
     audioId: string,
@@ -303,7 +303,7 @@ export function AdminContentPanel({
 
     const nextAudioAttachments = { ...(existingClause?.audioAttachments ?? {}) };
     const metadataInputs: Array<
-      Omit<ContentAudioMetadataRecord, 'createdAt' | 'updatedAt' | 'firestoreSynced'>
+      Omit<ContentAudioMetadataRecord, 'createdAt' | 'updatedAt' | 'supabaseSynced'>
     > = [];
 
     for (const role of stagedRoles) {
@@ -312,7 +312,7 @@ export function AdminContentPanel({
       const docId = buildContentAudioDocId('cms_books', clauseId, role, draftAudioLang);
       const recordInput: Omit<
         ContentAudioMetadataRecord,
-        'createdAt' | 'updatedAt' | 'firestoreSynced'
+        'createdAt' | 'updatedAt' | 'supabaseSynced'
       > = {
         id: docId,
         contentSource: 'cms_books',
@@ -376,7 +376,7 @@ export function AdminContentPanel({
     let syncedCount = 0;
     for (const metaInput of metadataInputs) {
       const res = await onUpsertContentAudio(metaInput, actor);
-      if (res.firestoreSynced) syncedCount += 1;
+      if (res.supabaseSynced) syncedCount += 1;
     }
 
     const audioSummary =
@@ -1222,10 +1222,10 @@ export function AdminContentPanel({
                         </span>
                         <span
                           className={`inline-flex items-center gap-1 text-[10px] font-semibold ${
-                            item.firestoreSynced ? 'text-emerald-700' : 'text-amber-700'
+                            item.supabaseSynced ? 'text-emerald-700' : 'text-amber-700'
                           }`}
                         >
-                          {item.firestoreSynced ? (
+                          {item.supabaseSynced ? (
                             <>
                               <CheckCircle2 className="h-3 w-3" />
                               Supabase Synced

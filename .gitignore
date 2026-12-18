@@ -4,5 +4,22 @@ dist/
 coverage/
 .DS_Store
 *.log
-.env*
+.env
+.env.*
 !.env.example
+
+# Sensitive keystores, signing credentials, and certificates
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+key.properties
+google-services.json
+
+# Runtime caches and local database snapshots
+data/*.json
+.ott-audio-uploads/
+.tts-cache/
+.playwright-cli/

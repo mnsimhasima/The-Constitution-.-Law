@@ -60,9 +60,9 @@ interface ExistingClauseAudioPanelProps {
   isFirebaseSignedIn: boolean;
   contentAudioMetadata: ContentAudioMetadataRecord[];
   onUpsertContentAudio: (
-    input: Omit<ContentAudioMetadataRecord, 'createdAt' | 'updatedAt' | 'firestoreSynced'>,
+    input: Omit<ContentAudioMetadataRecord, 'createdAt' | 'updatedAt' | 'supabaseSynced'>,
     actor: StaffActor
-  ) => Promise<{ record: ContentAudioMetadataRecord; firestoreSynced: boolean; error?: string }>;
+  ) => Promise<{ record: ContentAudioMetadataRecord; supabaseSynced: boolean; error?: string }>;
   onDeleteContentAudio: (audioId: string, actor: StaffActor) => Promise<void>;
   onFeedback: (message: string) => void;
 }
@@ -137,7 +137,7 @@ export function ExistingClauseAudioPanel({
       if (result.error) {
         setLocalError(`Audio saved locally, but Supabase sync returned: ${result.error}`);
       } else {
-        const syncNote = result.firestoreSynced
+        const syncNote = result.supabaseSynced
           ? `Stored in Supabase DB + S3 at content_audio_metadata/${result.record.id}`
           : `Linked to node ${clause.id} (content_audio_metadata/${result.record.id})`;
         onFeedback(`Uploaded "${uploaded.fileName}" for ${clause.number} (${role}). ${syncNote}.`);
@@ -208,7 +208,7 @@ export function ExistingClauseAudioPanel({
           const activeDuration = matchingRecord?.durationLabel ?? fallbackAttachment?.durationLabel;
           const activeSize = matchingRecord?.byteSize ?? fallbackAttachment?.byteSize ?? 0;
           const activeDocId = matchingRecord?.id ?? fallbackAttachment?.audioMetadataId;
-          const isSynced = matchingRecord?.firestoreSynced ?? false;
+          const isSynced = matchingRecord?.supabaseSynced ?? false;
           const isUploading = uploadingRole === block.role;
 
           return (

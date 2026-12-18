@@ -10,8 +10,11 @@ import {
   Layers,
   Library,
   LifeBuoy,
+  Loader2,
   LogIn,
   LogOut,
+  Mic,
+  MicOff,
   Moon,
   MoreVertical,
   Palette,
@@ -31,6 +34,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
 import { SUPPORTED_LANGUAGES } from '../data/booksData';
+import { useVoiceSearch } from '../hooks/useVoiceSearch';
 import type {
   AppTab,
   LanguageCode,
@@ -65,6 +69,7 @@ interface NavigationShellProps {
   onOpenSettings: (section?: SettingsSection) => void;
   onOpenSupportModal: () => void;
   onOpenAdminDashboard: () => void;
+  onOpenAppUpdateModal?: () => void;
   // Contextual Search state (Library, Plans, Read)
   librarySearch: string;
   onLibrarySearchChange: (q: string) => void;
@@ -118,6 +123,7 @@ export function NavigationShell({
   onOpenSettings,
   onOpenSupportModal,
   onOpenAdminDashboard,
+  onOpenAppUpdateModal,
   librarySearch,
   onLibrarySearchChange,
   libraryBooks = [],
@@ -141,6 +147,24 @@ export function NavigationShell({
   const [isHeaderSearchFocused, setIsHeaderSearchFocused] = useState(false);
   const [isLibrarySearchOpen, setIsLibrarySearchOpen] = useState(false);
 
+  const libraryVoiceSearch = useVoiceSearch({
+    language,
+    onTranscript: (spoken, isFinal) => {
+      onLibrarySearchChange(spoken);
+      setIsLibrarySearchOpen(true);
+      if (isFinal && spoken.trim()) {
+        onCommitLibrarySearch?.(spoken);
+      }
+    },
+  });
+
+  const plansVoiceSearch = useVoiceSearch({
+    language,
+    onTranscript: (spoken) => {
+      onPlansSearchChange(spoken);
+    },
+  });
+
   const activeLangMeta =
     SUPPORTED_LANGUAGES.find((l) => l.code === language) ?? SUPPORTED_LANGUAGES[0];
   const unreadCount = notifications.filter((n) => n.unread).length;
@@ -149,6 +173,8 @@ export function NavigationShell({
     setOpenPopover('none');
     setIsHeaderSearchFocused(false);
     setIsLibrarySearchOpen(false);
+    libraryVoiceSearch.stop();
+    plansVoiceSearch.stop();
   }, [activeTab]);
 
   useEffect(() => {
@@ -302,87 +328,177 @@ export function NavigationShell({
       );
     }
 
-    // 3. LIBRARY TAB: ONLY the Search bar (no notifications, QR, settings, or logo)
+    // 3. LIBRARY TAB: Search bar with Speech-to-Text Voice Search + Direct AI Live Voice Mode button
     if (activeTab === 'library') {
       return (
-        <div className="relative flex w-full items-center">
-          <Search className="pointer-events-none absolute left-3 h-4 w-4 text-slate-400" />
-          <input
-            type="text"
-            role="searchbox"
-            value={librarySearch}
-            onChange={(e) => {
-              onLibrarySearchChange(e.target.value);
-              if (!isLibrarySearchOpen) setIsLibrarySearchOpen(true);
-            }}
-            onFocus={() => {
-              setIsHeaderSearchFocused(true);
-              setIsLibrarySearchOpen(true);
-            }}
-            onClick={() => setIsLibrarySearchOpen(true)}
-            onBlur={() => setIsHeaderSearchFocused(false)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                if (librarySearch.trim()) {
-                  onCommitLibrarySearch?.(librarySearch);
+        <div className="flex w-full items-center gap-2">
+          <div className="relative flex min-w-0 flex-1 items-center">
+            <Search className="pointer-events-none absolute left-3 h-4 w-4 text-slate-400" />
+            <input
+              type="text"
+              role="searchbox"
+              value={librarySearch}
+              onChange={(e) => {
+                onLibrarySearchChange(e.target.value);
+                if (!isLibrarySearchOpen) setIsLibrarySearchOpen(true);
+              }}
+              onFocus={() => {
+                setIsHeaderSearchFocused(true);
+                setIsLibrarySearchOpen(true);
+              }}
+              onClick={() => setIsLibrarySearchOpen(true)}
+              onBlur={() => setIsHeaderSearchFocused(false)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  if (librarySearch.trim()) {
+                    onCommitLibrarySearch?.(librarySearch);
+                  }
+                  setIsLibrarySearchOpen(false);
+                  e.currentTarget.blur();
+                } else if (e.key === 'Escape') {
+                  setIsLibrarySearchOpen(false);
+                  e.currentTarget.blur();
                 }
-                setIsLibrarySearchOpen(false);
-                e.currentTarget.blur();
-              } else if (e.key === 'Escape') {
-                setIsLibrarySearchOpen(false);
-                e.currentTarget.blur();
+              }}
+              placeholder={
+                libraryVoiceSearch.isListening
+                  ? 'Listening… speak book, article, or law…'
+                  : libraryVoiceSearch.isTranscribing
+                    ? 'Transcribing voice search…'
+                    : 'Search library books, articles, or తెలుగు…'
               }
-            }}
-            placeholder="Search library books, articles, or తెలుగు…"
-            aria-label="Search library"
-            aria-expanded={isLibrarySearchOpen}
-            className="h-10 w-full rounded-xl border border-slate-200 bg-slate-50 pl-9 pr-9 text-xs font-medium text-slate-900 outline-none transition focus:border-blue-600 focus:bg-white dark:border-slate-700 dark:bg-[#0D111A] dark:text-white"
-          />
-          {librarySearch && (
-            <button
-              type="button"
-              onClick={() => onLibrarySearchChange('')}
-              aria-label="Clear library search"
-              className="absolute right-2.5 flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-200/60 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-white cursor-pointer"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          )}
+              aria-label="Search library"
+              aria-expanded={isLibrarySearchOpen}
+              className={`h-10 w-full rounded-xl border bg-slate-50 pl-9 text-xs font-medium text-slate-900 outline-none transition focus:border-blue-600 focus:bg-white dark:bg-[#0D111A] dark:text-white ${
+                librarySearch ? 'pr-[72px]' : 'pr-11'
+              } ${
+                libraryVoiceSearch.isListening
+                  ? 'border-rose-500 ring-2 ring-rose-500/20'
+                  : 'border-slate-200 dark:border-slate-700'
+              }`}
+            />
+            <div className="absolute right-1.5 flex items-center gap-0.5">
+              {librarySearch && (
+                <button
+                  type="button"
+                  onClick={() => onLibrarySearchChange('')}
+                  aria-label="Clear library search"
+                  className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-200/60 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-white cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="library-voice-search-btn"
+                onClick={() => libraryVoiceSearch.toggle()}
+                aria-label={
+                  libraryVoiceSearch.isListening
+                    ? 'Stop voice search'
+                    : 'Search library with voice'
+                }
+                aria-pressed={libraryVoiceSearch.isListening}
+                title={
+                  libraryVoiceSearch.isListening
+                    ? 'Stop voice search'
+                    : 'Voice Search (Speech-to-Text)'
+                }
+                className={`flex h-7 w-7 items-center justify-center rounded-lg transition cursor-pointer ${
+                  libraryVoiceSearch.isListening
+                    ? 'bg-rose-600 text-white shadow-sm'
+                    : 'text-slate-500 hover:bg-blue-50 hover:text-[#2563EB] dark:text-slate-300 dark:hover:bg-blue-500/15 dark:hover:text-blue-400'
+                }`}
+              >
+                {libraryVoiceSearch.isTranscribing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : libraryVoiceSearch.isListening ? (
+                  <MicOff className="h-3.5 w-3.5" />
+                ) : (
+                  <Mic className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </div>
+          </div>
         </div>
       );
     }
 
-    // 4. PLANS TAB: ONLY the Search bar (no notifications, QR, settings, or logo)
+    // 4. PLANS TAB: Search bar with Speech-to-Text Voice Search + Direct AI Live Voice Mode button
     if (activeTab === 'plans') {
       return (
-        <div className="relative flex w-full items-center">
-          <Search className="pointer-events-none absolute left-3 h-4 w-4 text-slate-400" />
-          <input
-            type="search"
-            value={plansSearch}
-            onChange={(e) => onPlansSearchChange(e.target.value)}
-            onFocus={() => setIsHeaderSearchFocused(true)}
-            onBlur={() => setIsHeaderSearchFocused(false)}
-            placeholder="Search study plans & daily tracks…"
-            aria-label="Search plans"
-            className="h-10 w-full rounded-xl border border-slate-200 bg-slate-50 pl-9 pr-9 text-xs font-medium text-slate-900 outline-none transition focus:border-blue-600 focus:bg-white dark:border-slate-700 dark:bg-[#0D111A] dark:text-white"
-          />
-          {plansSearch && (
-            <button
-              type="button"
-              onClick={() => onPlansSearchChange('')}
-              aria-label="Clear plans search"
-              className="absolute right-2.5 text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          )}
+        <div className="flex w-full items-center gap-2">
+          <div className="relative flex min-w-0 flex-1 items-center">
+            <Search className="pointer-events-none absolute left-3 h-4 w-4 text-slate-400" />
+            <input
+              type="search"
+              value={plansSearch}
+              onChange={(e) => onPlansSearchChange(e.target.value)}
+              onFocus={() => setIsHeaderSearchFocused(true)}
+              onBlur={() => setIsHeaderSearchFocused(false)}
+              placeholder={
+                plansVoiceSearch.isListening
+                  ? 'Listening… speak plan or case law…'
+                  : plansVoiceSearch.isTranscribing
+                    ? 'Transcribing voice search…'
+                    : 'Search study plans & daily tracks…'
+              }
+              aria-label="Search plans"
+              className={`h-10 w-full rounded-xl border bg-slate-50 pl-9 text-xs font-medium text-slate-900 outline-none transition focus:border-blue-600 focus:bg-white dark:bg-[#0D111A] dark:text-white ${
+                plansSearch ? 'pr-[72px]' : 'pr-11'
+              } ${
+                plansVoiceSearch.isListening
+                  ? 'border-rose-500 ring-2 ring-rose-500/20'
+                  : 'border-slate-200 dark:border-slate-700'
+              }`}
+            />
+            <div className="absolute right-1.5 flex items-center gap-0.5">
+              {plansSearch && (
+                <button
+                  type="button"
+                  onClick={() => onPlansSearchChange('')}
+                  aria-label="Clear plans search"
+                  className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-200/60 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-white cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="plans-voice-search-btn"
+                onClick={() => plansVoiceSearch.toggle()}
+                aria-label={
+                  plansVoiceSearch.isListening
+                    ? 'Stop voice search'
+                    : 'Search study plans with voice'
+                }
+                aria-pressed={plansVoiceSearch.isListening}
+                title={
+                  plansVoiceSearch.isListening
+                    ? 'Stop voice search'
+                    : 'Voice Search (Speech-to-Text)'
+                }
+                className={`flex h-7 w-7 items-center justify-center rounded-lg transition cursor-pointer ${
+                  plansVoiceSearch.isListening
+                    ? 'bg-rose-600 text-white shadow-sm'
+                    : 'text-slate-500 hover:bg-blue-50 hover:text-[#2563EB] dark:text-slate-300 dark:hover:bg-blue-500/15 dark:hover:text-blue-400'
+                }`}
+              >
+                {plansVoiceSearch.isTranscribing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : plansVoiceSearch.isListening ? (
+                  <MicOff className="h-3.5 w-3.5" />
+                ) : (
+                  <Mic className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </div>
+          </div>
         </div>
       );
     }
 
-    // 5. PROFILE TAB: Logo & App Name HIDDEN — ONLY QR Code, Settings, and More Menu!
+    // 5. PROFILE TAB: QR Code, Settings, and More Menu
     return (
       <div className="flex w-full items-center justify-end gap-1.5">
         <button
@@ -469,10 +585,10 @@ export function NavigationShell({
         </div>
       </header>
 
-      {/* Mobile Contextual Top Header (56px — 100% responsive, per-tab exact controls, auto-hides on scroll) */}
+      {/* Mobile Contextual Top Header (56px + safe-top — extends seamlessly behind transparent status bar) */}
       <header
         data-chrome-hidden={isChromeHidden ? 'true' : 'false'}
-        className={`sticky top-0 flex h-14 w-full items-center border-b border-slate-200/80 bg-white/95 px-3 backdrop-blur-xl transition-all duration-300 ease-out will-change-transform dark:border-slate-800/80 dark:bg-[#0D111A]/95 lg:hidden ${
+        className={`sticky top-0 flex w-full flex-col border-b border-slate-200/80 bg-white/95 pt-[var(--safe-top)] backdrop-blur-xl transition-all duration-300 ease-out will-change-transform dark:border-slate-800/80 dark:bg-[#0D111A]/95 lg:hidden ${
           activeTab === 'library' && isLibrarySearchOpen ? 'z-50' : 'z-30'
         } ${
           isChromeHidden
@@ -480,7 +596,9 @@ export function NavigationShell({
             : 'translate-y-0 opacity-100'
         }`}
       >
-        {renderContextualHeaderControls(false)}
+        <div className="flex h-14 w-full items-center px-3">
+          {renderContextualHeaderControls(false)}
+        </div>
       </header>
 
       {/* Library Search Overlay (Recent Searches + Trending Legal Topics + Instant Matches) */}
@@ -523,7 +641,7 @@ export function NavigationShell({
         <div
           role="menu"
           aria-label="Choose language"
-          className="fixed right-3 top-16 z-50 w-56 max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border border-slate-200 bg-white p-1.5 shadow-2xl dark:border-slate-800 dark:bg-[#121620] lg:right-8 lg:top-20"
+          className="fixed right-3 top-[calc(4rem+var(--safe-top))] z-50 w-56 max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border border-slate-200 bg-white p-1.5 shadow-2xl dark:border-slate-800 dark:bg-[#121620] lg:right-8 lg:top-20"
         >
           {SUPPORTED_LANGUAGES.map((opt) => {
             const active = opt.code === language;
@@ -566,7 +684,7 @@ export function NavigationShell({
         <div
           role="dialog"
           aria-label="Notifications"
-          className="fixed inset-x-3 top-16 z-50 mx-auto max-w-md overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-[#121620] lg:left-auto lg:right-8 lg:top-20 lg:w-96"
+          className="fixed inset-x-3 top-[calc(4rem+var(--safe-top))] z-50 mx-auto max-w-md overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-[#121620] lg:left-auto lg:right-8 lg:top-20 lg:w-96"
         >
           <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3 dark:border-slate-800">
             <p className="font-display text-sm font-bold text-slate-950 dark:text-white">
@@ -597,18 +715,33 @@ export function NavigationShell({
               <button
                 key={item.id}
                 type="button"
+                data-testid={item.actionKind === 'app_update' ? 'notification-app-update-item' : undefined}
                 onClick={() => {
                   onMarkNotificationRead(item.id);
-                  if (item.targetTab) onSelectTab(item.targetTab);
+                  if (item.actionKind === 'app_update') {
+                    onOpenAppUpdateModal?.();
+                  } else if (item.targetTab) {
+                    onSelectTab(item.targetTab);
+                  }
                   setOpenPopover('none');
                 }}
                 className={`block w-full px-4 py-3 text-left transition hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer ${
-                  item.unread ? 'bg-blue-50/50 dark:bg-blue-500/10' : ''
+                  item.actionKind === 'app_update'
+                    ? 'bg-gradient-to-r from-blue-50 to-indigo-50/60 dark:from-blue-500/15 dark:to-indigo-500/10'
+                    : item.unread
+                      ? 'bg-blue-50/50 dark:bg-blue-500/10'
+                      : ''
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
                   <p className="text-xs font-bold text-slate-950 dark:text-white">{item.title}</p>
-                  <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                  <span
+                    className={`shrink-0 font-mono text-[10px] ${
+                      item.actionKind === 'app_update'
+                        ? 'font-bold text-blue-600 dark:text-sky-400'
+                        : 'text-slate-400'
+                    }`}
+                  >
                     {item.timeLabel}
                   </span>
                 </div>
@@ -626,7 +759,7 @@ export function NavigationShell({
         <div
           role="menu"
           aria-label="Read options"
-          className="fixed right-3 top-16 z-50 w-60 max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border border-slate-200 bg-white p-1.5 shadow-2xl dark:border-slate-800 dark:bg-[#121620] lg:right-8 lg:top-20"
+          className="fixed right-3 top-[calc(4rem+var(--safe-top))] z-50 w-60 max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border border-slate-200 bg-white p-1.5 shadow-2xl dark:border-slate-800 dark:bg-[#121620] lg:right-8 lg:top-20"
         >
           <button
             type="button"
@@ -697,7 +830,7 @@ export function NavigationShell({
         <div
           role="menu"
           aria-label="Profile more menu"
-          className="fixed right-3 top-16 z-50 w-64 max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border border-slate-200 bg-white p-1.5 shadow-2xl dark:border-slate-800 dark:bg-[#121620] lg:right-8 lg:top-20"
+          className="fixed right-3 top-[calc(4rem+var(--safe-top))] z-50 w-64 max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border border-slate-200 bg-white p-1.5 shadow-2xl dark:border-slate-800 dark:bg-[#121620] lg:right-8 lg:top-20"
         >
           <button
             type="button"
@@ -868,20 +1001,20 @@ export function NavigationShell({
       <main
         className={`mx-auto w-full max-w-6xl px-3.5 pt-4 sm:px-5 lg:pt-6 ${
           activeTab === 'read'
-            ? 'pb-40 lg:pb-32'
+            ? 'pb-[calc(10rem+var(--safe-bottom))] lg:pb-32'
             : hasActiveAudio
-              ? 'pb-44 lg:pb-32'
-              : 'pb-24 lg:pb-16'
+              ? 'pb-[calc(11rem+var(--safe-bottom))] lg:pb-32'
+              : 'pb-[calc(6rem+var(--safe-bottom))] lg:pb-16'
         }`}
       >
         {children}
       </main>
 
-      {/* Mobile Floating Glass Bottom Pill-Dock (60px height — auto-hides smoothly on scroll) */}
+      {/* Mobile Floating Glass Bottom Pill-Dock (60px height — respects Android system navigation bar inset) */}
       <nav
         aria-label="Mobile navigation"
         data-chrome-hidden={isChromeHidden ? 'true' : 'false'}
-        className={`fixed inset-x-3 bottom-2.5 z-30 transition-all duration-300 ease-out will-change-transform lg:hidden ${
+        className={`fixed inset-x-3 bottom-[calc(0.625rem+var(--safe-bottom))] z-30 transition-all duration-300 ease-out will-change-transform lg:hidden ${
           isChromeHidden
             ? 'pointer-events-none translate-y-[150%] opacity-0'
             : 'translate-y-0 opacity-100'

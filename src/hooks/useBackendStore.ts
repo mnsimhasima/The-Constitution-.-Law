@@ -1,6 +1,28 @@
-import type { User } from 'firebase/auth';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { INITIAL_LAW_BOOKS } from '../data/booksData';
+import {
+  fetchAudioAssetsFromSupabase,
+  fetchBookEditionsFromSupabase,
+  fetchContentNodesFromSupabase,
+  fetchDailySpotlightsFromSupabase,
+  fetchMasterBooksFromSupabase,
+  fetchPlanCatalogFromSupabase,
+  fetchPublicCmsCatalogViaPostgrest,
+  getSupabaseAudioBucket,
+  getSupabaseBrowserClient,
+  initSupabaseBrowserClient,
+  isSupabaseBrowserConfigured,
+  uploadAudioFileToSupabaseS3,
+  uploadAudioToSupabaseStorageBucket,
+} from '../lib/supabaseBrowserClient';
+import type {
+  ContentNode,
+  ContentNodeType,
+  OttAudioAsset,
+  OttBookEdition,
+  OttMasterBook,
+} from '../types/ott';
 import type {
   AccountRole,
   AccountStatus,
@@ -9,25 +31,49 @@ import type {
   AuditLogEntry,
   CmsBook,
   CmsBookStatus,
+  CmsNotificationRecord,
   CommunityModerationResponse,
   ContentAudioMetadataRecord,
+  DailySpotlightRecord,
   ModerationCommunityPost,
+  PlanCategoryRecord,
+  PlanStatus,
+  PlanStudyMode,
   SourceRightRecord,
   StaffRole,
   StaffRoleRecord,
+  StudyPlanRecord,
   SupportTicket,
   SystemSettingsRecord,
   TicketCategory,
   TicketPriority,
   TicketStatus,
   UserDirectoryRecord,
+  UserPlanProgressRecord,
+  UserPlanSubscriptionRecord,
 } from '../types/backend';
 import type { Chapter, Clause, LawBook } from '../types/library';
 import {
   buildClauseAudioAttachment,
   sanitizeContentAudioMetadataRecord,
 } from '../utils/contentAudioMetadata';
+import {
+  loadInitialPlansCatalog,
+  loadInitialSpotlights,
+  mergeLivePlansCatalog,
+  mergeLiveSpotlights,
+  savePlansCatalogToStorage,
+  saveSpotlightsToStorage,
+} from '../utils/offlineCatalogFallback';
 import { BOOTSTRAPPED_ADMIN_EMAIL, resolveUserRole } from '../utils/rbacLogic';
+
+export interface StoreAuthUser {
+  uid: string;
+  displayName: string | null;
+  email: string | null;
+  photoURL?: string | null;
+  providerData?: Array<{ providerId?: string | null }>;
+}
 
 const BACKEND_STORAGE_KEY = 'constitution_law_backend_cms_v1';
 
@@ -497,8 +543,222 @@ async function supabaseCmsRequest(url: string, method: 'POST' | 'PUT' | 'PATCH' 
   return res.json().catch(() => ({}));
 }
 
-export function useBackendStore(user: User | null) {
+export function useBackendStore(user: StoreAuthUser | null) {
   const [state, setState] = useState<PersistedBackendState>(() => loadInitialBackendState());
+  const [supabase, setSupabase] = useState<SupabaseClient | null>(() => getSupabaseBrowserClient());
+  const [masterBooks, setMasterBooks] = useState<OttMasterBook[]>([]);
+  const [bookEditions, setBookEditions] = useState<OttBookEdition[]>([]);
+  const [contentNodesByEdition, setContentNodesByEdition] = useState<
+    Record<string, ContentNode[]>
+  >({});
+  const [audioAssets, setAudioAssets] = useState<OttAudioAsset[]>([]);
+  const [spotlights, setSpotlights] = useState<DailySpotlightRecord[]>(
+    () =>
+      loadInitialSpotlights(typeof window !== 'undefined' ? window.localStorage : null).spotlights
+  );
+  const [todaySpotlight, setTodaySpotlight] = useState<DailySpotlightRecord | null>(
+    () =>
+      loadInitialSpotlights(typeof window !== 'undefined' ? window.localStorage : null)
+        .todaySpotlight
+  );
+  const [cmsNotifications, setCmsNotifications] = useState<CmsNotificationRecord[]>([]);
+  const [planCategories, setPlanCategories] = useState<PlanCategoryRecord[]>(
+    () =>
+      loadInitialPlansCatalog(typeof window !== 'undefined' ? window.localStorage : null).categories
+  );
+  const [cmsPlans, setCmsPlans] = useState<StudyPlanRecord[]>(
+    () =>
+      loadInitialPlansCatalog(typeof window !== 'undefined' ? window.localStorage : null).plans
+  );
+  const [planSubscriptions, setPlanSubscriptions] = useState<UserPlanSubscriptionRecord[]>(() => {
+    try {
+      const raw = localStorage.getItem('constitution_law_plan_subs_v1');
+      return raw ? (JSON.parse(raw) as UserPlanSubscriptionRecord[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [planItemProgress, setPlanItemProgress] = useState<UserPlanProgressRecord[]>(() => {
+    try {
+      const raw = localStorage.getItem('constitution_law_plan_progress_v1');
+      return raw ? (JSON.parse(raw) as UserPlanProgressRecord[]) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  // Initialize @supabase/supabase-js client dynamically from public runtime config if VITE_* env vars were not set
+  useEffect(() => {
+    if (supabase) return;
+    let cancelled = false;
+    void initSupabaseBrowserClient().then((client) => {
+      if (!cancelled && client) {
+        setSupabase(client);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [supabase]);
+
+  const supabaseDirectConfigured = Boolean(supabase) || isSupabaseBrowserConfigured();
+  const audioStorageBucket = getSupabaseAudioBucket();
+
+  const refreshUnifiedCatalog = useCallback(async () => {
+    const [masters, editions, assets] = await Promise.all([
+      fetchMasterBooksFromSupabase(),
+      fetchBookEditionsFromSupabase(),
+      fetchAudioAssetsFromSupabase(),
+    ]);
+    setMasterBooks(masters);
+    setBookEditions(editions);
+    setAudioAssets(assets);
+    return { masterBooks: masters, bookEditions: editions, audioAssets: assets };
+  }, []);
+
+  const isAuthenticatedStaff = Boolean(
+    user && resolveUserRole(user.email ?? '', user.uid, state.staffRoles) !== 'user'
+  );
+
+  const refreshSpotlights = useCallback(async () => {
+    try {
+      const [todayRes, listFromSupabase, notifRes] = await Promise.all([
+        fetch('/api/spotlights/today', { cache: 'no-store' })
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
+        fetchDailySpotlightsFromSupabase().catch(() => []),
+        isAuthenticatedStaff
+          ? fetch('/api/cms/notifications', { cache: 'no-store' })
+              .then((r) => (r.ok ? r.json() : null))
+              .catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      const storage = typeof window !== 'undefined' ? window.localStorage : null;
+      const current = loadInitialSpotlights(storage);
+      const merged = mergeLiveSpotlights(
+        current,
+        (todayRes?.spotlight ?? null) as DailySpotlightRecord | null,
+        Array.isArray(listFromSupabase) ? listFromSupabase : []
+      );
+      setTodaySpotlight(merged.todaySpotlight);
+      setSpotlights(merged.spotlights);
+      saveSpotlightsToStorage(merged, storage);
+
+      if (notifRes && Array.isArray(notifRes.notifications)) {
+        setCmsNotifications(notifRes.notifications);
+      }
+    } catch {
+      // Keep bundled/cached spotlight state if offline
+    }
+  }, [isAuthenticatedStaff]);
+
+  const refreshPlansCatalog = useCallback(async () => {
+    const storage = typeof window !== 'undefined' ? window.localStorage : null;
+    try {
+      let livePayload: { categories?: PlanCategoryRecord[]; plans?: StudyPlanRecord[] } | null = null;
+      try {
+        const res = await fetch('/api/plans/bootstrap?includeDrafts=true', { cache: 'no-store' });
+        if (res.ok) {
+          livePayload = (await res.json()) as {
+            categories?: PlanCategoryRecord[];
+            plans?: StudyPlanRecord[];
+          };
+        }
+      } catch {
+        // Fallback to direct Supabase PostgREST catalog when backend API is unreachable (e.g., standalone APK)
+      }
+
+      if (!livePayload || (!livePayload.plans?.length && !livePayload.categories?.length)) {
+        const sbPayload = await fetchPlanCatalogFromSupabase(false).catch(() => null);
+        if (sbPayload && (sbPayload.plans.length > 0 || sbPayload.categories.length > 0)) {
+          livePayload = sbPayload;
+        }
+      }
+
+      const current = loadInitialPlansCatalog(storage);
+      const merged = mergeLivePlansCatalog(current, livePayload);
+      setPlanCategories(merged.categories);
+      setCmsPlans(merged.plans);
+      if (livePayload && (livePayload.plans?.length || livePayload.categories?.length)) {
+        savePlansCatalogToStorage(merged, storage);
+      }
+      return merged;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const planUserId = user?.uid ?? 'guest-local';
+
+  const refreshUserPlanState = useCallback(async (uid = planUserId) => {
+    // Guest readers store study plan progress locally in localStorage; only signed-in users sync to the server.
+    if (!user?.uid || !uid || uid === 'guest-local') return;
+    try {
+      const res = await fetch(`/api/plans/user/${encodeURIComponent(uid)}/state`, {
+        cache: 'no-store',
+      });
+      if (!res.ok) return;
+      const json = (await res.json()) as {
+        subscriptions?: UserPlanSubscriptionRecord[];
+        progress?: UserPlanProgressRecord[];
+      };
+      if (Array.isArray(json.subscriptions)) {
+        setPlanSubscriptions((prev) => {
+          const merged = new Map<string, UserPlanSubscriptionRecord>();
+          for (const item of prev) merged.set(item.planId, item);
+          for (const item of json.subscriptions!) merged.set(item.planId, item);
+          return Array.from(merged.values());
+        });
+      }
+      if (Array.isArray(json.progress)) {
+        setPlanItemProgress((prev) => {
+          const merged = new Map<string, UserPlanProgressRecord>();
+          for (const item of prev) merged.set(`${item.planDayId}::${item.planDayItemId}`, item);
+          for (const item of json.progress!) merged.set(`${item.planDayId}::${item.planDayItemId}`, item);
+          return Array.from(merged.values());
+        });
+      }
+    } catch {
+      // keep local cache if offline
+    }
+  }, [planUserId, user?.uid]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('constitution_law_plan_subs_v1', JSON.stringify(planSubscriptions));
+    } catch {
+      // ignore quota errors
+    }
+  }, [planSubscriptions]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('constitution_law_plan_progress_v1', JSON.stringify(planItemProgress));
+    } catch {
+      // ignore quota errors
+    }
+  }, [planItemProgress]);
+
+  useEffect(() => {
+    void refreshUserPlanState(planUserId);
+  }, [planUserId, refreshUserPlanState]);
+
+  const loadEditionContentNodes = useCallback(
+    async (
+      editionId: string,
+      options?: { nodeType?: ContentNodeType; includeDeleted?: boolean }
+    ): Promise<ContentNode[]> => {
+      const nodes = await fetchContentNodesFromSupabase(editionId, options);
+      if (!options?.nodeType && !options?.includeDeleted) {
+        setContentNodesByEdition((prev) => ({
+          ...prev,
+          [editionId]: nodes,
+        }));
+      }
+      return nodes;
+    },
+    []
+  );
 
   // Persist locally so edits, imports, and approvals persist immediately across refreshes and tabs
   useEffect(() => {
@@ -509,28 +769,59 @@ export function useBackendStore(user: User | null) {
     }
   }, [state]);
 
-  // Hydrate all CMS collections from Supabase PostgreSQL via /api/supabase/cms/bootstrap
+  // Hydrate unified catalog via Supabase PostgREST and operational CMS state via Supabase endpoints
   useEffect(() => {
     let cancelled = false;
     async function hydrateFromSupabase() {
       try {
-        const res = await fetch('/api/supabase/cms/bootstrap', { cache: 'no-store' });
-        if (!res.ok || cancelled) return;
-        const remote = (await res.json()) as Partial<PersistedBackendState>;
+        const [unifiedRes, postgrestPublic, bootstrapRes] = await Promise.all([
+          refreshUnifiedCatalog().catch(() => null),
+          fetchPublicCmsCatalogViaPostgrest().catch(() => null),
+          fetch('/api/supabase/cms/bootstrap', { cache: 'no-store' }).catch(() => null),
+          refreshSpotlights().catch(() => null),
+          refreshPlansCatalog().catch(() => null),
+        ]);
+
         if (cancelled) return;
+
+        // Preload unified content_nodes for the primary edition via Supabase PostgREST
+        const firstEditionId = unifiedRes?.bookEditions[0]?.id;
+        if (firstEditionId) {
+          void loadEditionContentNodes(firstEditionId).catch(() => {});
+        }
+
+        const remote =
+          bootstrapRes && bootstrapRes.ok
+            ? ((await bootstrapRes.json()) as Partial<PersistedBackendState>)
+            : {};
+        if (cancelled) return;
+
+        const nextCmsBooks =
+          postgrestPublic && postgrestPublic.cmsBooks.length > 0
+            ? postgrestPublic.cmsBooks
+            : remote.cmsBooks;
+        const nextContentAudio =
+          postgrestPublic && postgrestPublic.contentAudioMetadata.length > 0
+            ? postgrestPublic.contentAudioMetadata
+            : remote.contentAudioMetadata;
+        const nextCommunityPosts =
+          postgrestPublic && postgrestPublic.communityPosts.length > 0
+            ? postgrestPublic.communityPosts
+            : remote.communityPosts;
+
         setState((prev) => ({
           cmsBooks:
-            Array.isArray(remote.cmsBooks) && remote.cmsBooks.length > 0
-              ? remote.cmsBooks
+            Array.isArray(nextCmsBooks) && nextCmsBooks.length > 0
+              ? nextCmsBooks
               : prev.cmsBooks,
           audioTracks:
             Array.isArray(remote.audioTracks) && remote.audioTracks.length > 0
               ? remote.audioTracks
               : prev.audioTracks,
           contentAudioMetadata:
-            Array.isArray(remote.contentAudioMetadata) && remote.contentAudioMetadata.length > 0
-              ? remote.contentAudioMetadata.map((item) =>
-                  sanitizeContentAudioMetadataRecord({ ...item, firestoreSynced: true })
+            Array.isArray(nextContentAudio) && nextContentAudio.length > 0
+              ? nextContentAudio.map((item) =>
+                  sanitizeContentAudioMetadataRecord({ ...item, supabaseSynced: true })
                 )
               : prev.contentAudioMetadata,
           staffRoles:
@@ -542,8 +833,8 @@ export function useBackendStore(user: User | null) {
               ? remote.userDirectory
               : prev.userDirectory,
           communityPosts:
-            Array.isArray(remote.communityPosts) && remote.communityPosts.length > 0
-              ? remote.communityPosts
+            Array.isArray(nextCommunityPosts) && nextCommunityPosts.length > 0
+              ? nextCommunityPosts
               : prev.communityPosts,
           supportTickets:
             Array.isArray(remote.supportTickets) && remote.supportTickets.length > 0
@@ -569,7 +860,7 @@ export function useBackendStore(user: User | null) {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [loadEditionContentNodes, refreshUnifiedCatalog]);
 
   // Record authenticated Google user in Supabase user_directory
   useEffect(() => {
@@ -873,12 +1164,12 @@ export function useBackendStore(user: User | null) {
 
   const upsertContentAudioMetadata = useCallback(
     async (
-      input: Omit<ContentAudioMetadataRecord, 'createdAt' | 'updatedAt' | 'firestoreSynced'> & {
+      input: Omit<ContentAudioMetadataRecord, 'createdAt' | 'updatedAt' | 'supabaseSynced'> & {
         createdAt?: string;
         updatedAt?: string;
       },
       actor: StaffActor
-    ): Promise<{ record: ContentAudioMetadataRecord; firestoreSynced: boolean; error?: string }> => {
+    ): Promise<{ record: ContentAudioMetadataRecord; supabaseSynced: boolean; error?: string }> => {
       const nowIso = new Date().toISOString();
       const sanitized = sanitizeContentAudioMetadataRecord({
         ...input,
@@ -886,7 +1177,7 @@ export function useBackendStore(user: User | null) {
         uploadedByEmail: user?.email ?? input.uploadedByEmail ?? actor.email,
         createdAt: input.createdAt ?? nowIso,
         updatedAt: nowIso,
-        firestoreSynced: false,
+        supabaseSynced: false,
       });
 
       const clauseAttachment = buildClauseAudioAttachment(sanitized);
@@ -953,18 +1244,18 @@ export function useBackendStore(user: User | null) {
           await syncBookChaptersToSupabase(updatedCmsBook);
         }
 
-        const syncedRecord: ContentAudioMetadataRecord = { ...sanitized, firestoreSynced: true };
+        const syncedRecord: ContentAudioMetadataRecord = { ...sanitized, supabaseSynced: true };
         setState((prev) => ({
           ...prev,
           contentAudioMetadata: prev.contentAudioMetadata.map((item) =>
             item.id === syncedRecord.id ? syncedRecord : item
           ),
         }));
-        return { record: syncedRecord, firestoreSynced: true };
+        return { record: syncedRecord, supabaseSynced: true };
       } catch (error) {
         return {
           record: sanitized,
-          firestoreSynced: false,
+          supabaseSynced: false,
           error: error instanceof Error ? error.message : String(error),
         };
       }
@@ -1420,8 +1711,510 @@ export function useBackendStore(user: User | null) {
     [appendAuditLog, state.systemSettings, user]
   );
 
+  const saveSpotlight = useCallback(
+    async (
+      spotlight: DailySpotlightRecord,
+      actor: StaffActor
+    ): Promise<DailySpotlightRecord> => {
+      const savedRes = await supabaseCmsRequest(
+        `/api/spotlights/${encodeURIComponent(spotlight.id)}`,
+        'PUT',
+        { spotlight: { ...spotlight, createdByEmail: user?.email ?? actor.email } }
+      );
+      const saved = (savedRes.spotlight ?? spotlight) as DailySpotlightRecord;
+      setSpotlights((prev) => {
+        const exists = prev.some((item) => item.id === saved.id);
+        return exists
+          ? prev.map((item) => (item.id === saved.id ? saved : item))
+          : [saved, ...prev];
+      });
+      await refreshSpotlights();
+      appendAuditLog(
+        actor,
+        'SPOTLIGHT_SAVED',
+        'daily_spotlights',
+        saved.id,
+        `Saved Daily Spotlight "${saved.title}" (${saved.spotlightDate}, ${saved.frames.length} frames, status: ${saved.status}).`
+      );
+      return saved;
+    },
+    [appendAuditLog, refreshSpotlights, user?.email]
+  );
+
+  const deleteSpotlight = useCallback(
+    async (spotlightId: string, actor: StaffActor): Promise<void> => {
+      await supabaseCmsRequest(`/api/spotlights/${encodeURIComponent(spotlightId)}`, 'DELETE');
+      setSpotlights((prev) => prev.filter((item) => item.id !== spotlightId));
+      await refreshSpotlights();
+      appendAuditLog(
+        actor,
+        'SPOTLIGHT_DELETED',
+        'daily_spotlights',
+        spotlightId,
+        `Removed Daily Spotlight ${spotlightId}.`
+      );
+    },
+    [appendAuditLog, refreshSpotlights]
+  );
+
+  const uploadSpotlightMedia = useCallback(
+    async (
+      file: File,
+      options?: { spotlightId?: string; frameId?: string }
+    ): Promise<{
+      assetId: string;
+      mediaUrl: string;
+      publicUrl: string;
+      mimeType: string;
+      byteSize: number;
+    }> => {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ''));
+        reader.onerror = () => reject(new Error('Failed to read selected file.'));
+        reader.readAsDataURL(file);
+      });
+      const res = await fetch('/api/spotlights/media/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          spotlightId: options?.spotlightId,
+          frameId: options?.frameId,
+          originalFilename: file.name,
+          mimeType: file.type || 'application/octet-stream',
+          base64Data: dataUrl,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json?.error || `Upload failed (${res.status}).`);
+      }
+      return json;
+    },
+    []
+  );
+
+  const markCmsNotificationRead = useCallback(async (notifId: string) => {
+    setCmsNotifications((prev) =>
+      prev.map((n) => (n.id === notifId ? { ...n, isRead: true } : n))
+    );
+    await fetch(`/api/cms/notifications/${encodeURIComponent(notifId)}/read`, {
+      method: 'POST',
+    }).catch(() => {});
+  }, []);
+
+  const markAllCmsNotificationsRead = useCallback(async () => {
+    setCmsNotifications((prev) => prev.map((n) => ({ ...n, isRead: true })));
+    await fetch('/api/cms/notifications/read-all', { method: 'POST' }).catch(() => {});
+  }, []);
+
+  const triggerDailySpotlightReminder = useCallback(
+    async (slot: '00:00' | '06:00' = '00:00'): Promise<CmsNotificationRecord | null> => {
+      const res = await fetch('/api/cms/notifications/trigger-daily', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ slot }),
+      });
+      if (!res.ok) return null;
+      const json = (await res.json()) as { notification?: CmsNotificationRecord };
+      if (json.notification) {
+        setCmsNotifications((prev) => [json.notification!, ...prev]);
+        return json.notification;
+      }
+      return null;
+    },
+    []
+  );
+
+  const unreadCmsNotificationCount = useMemo(
+    () => cmsNotifications.filter((n) => !n.isRead).length,
+    [cmsNotifications]
+  );
+
+  const publishedPlans = useMemo(
+    () => cmsPlans.filter((p) => !p.isDeleted && p.status === 'published'),
+    [cmsPlans]
+  );
+
+  const savePlanCategory = useCallback(
+    async (
+      category: Partial<PlanCategoryRecord> & { name: string },
+      actor: StaffActor
+    ): Promise<PlanCategoryRecord> => {
+      const url = category.id
+        ? `/api/plans/categories/${encodeURIComponent(category.id)}`
+        : '/api/plans/categories';
+      const method = category.id ? 'PUT' : 'POST';
+      const res = await supabaseCmsRequest(url, method, { category });
+      const saved = res.category as PlanCategoryRecord;
+      await refreshPlansCatalog();
+      appendAuditLog(
+        actor,
+        'PLAN_CATEGORY_SAVED',
+        'plan_categories',
+        saved.id,
+        `Saved ${saved.parentId ? 'Sub-Category' : 'Category'} "${saved.name}".`
+      );
+      return saved;
+    },
+    [appendAuditLog, refreshPlansCatalog]
+  );
+
+  const reorderPlanCategories = useCallback(
+    async (orderedIds: string[], actor: StaffActor): Promise<void> => {
+      const res = await supabaseCmsRequest('/api/plans/categories/reorder', 'POST', {
+        orderedIds,
+      });
+      if (Array.isArray(res.categories)) {
+        setPlanCategories(res.categories);
+      } else {
+        await refreshPlansCatalog();
+      }
+      appendAuditLog(
+        actor,
+        'PLAN_CATEGORIES_REORDERED',
+        'plan_categories',
+        'order',
+        `Updated display order for ${orderedIds.length} plan categories.`
+      );
+    },
+    [appendAuditLog, refreshPlansCatalog]
+  );
+
+  const deletePlanCategory = useCallback(
+    async (categoryId: string, actor: StaffActor): Promise<void> => {
+      await supabaseCmsRequest(`/api/plans/categories/${encodeURIComponent(categoryId)}`, 'DELETE');
+      await refreshPlansCatalog();
+      appendAuditLog(
+        actor,
+        'PLAN_CATEGORY_DELETED',
+        'plan_categories',
+        categoryId,
+        `Deleted plan category ${categoryId}.`
+      );
+    },
+    [appendAuditLog, refreshPlansCatalog]
+  );
+
+  const saveStudyPlan = useCallback(
+    async (
+      plan: Partial<StudyPlanRecord> & { title: string },
+      actor: StaffActor
+    ): Promise<StudyPlanRecord> => {
+      const payload = {
+        ...plan,
+        createdByUid: plan.createdByUid || actor.uid,
+        createdByEmail: plan.createdByEmail || user?.email || actor.email,
+      };
+      const url = plan.id ? `/api/plans/${encodeURIComponent(plan.id)}` : '/api/plans';
+      const method = plan.id ? 'PUT' : 'POST';
+      const res = await supabaseCmsRequest(url, method, { plan: payload });
+      const saved = res.plan as StudyPlanRecord;
+      await refreshPlansCatalog();
+      appendAuditLog(
+        actor,
+        'STUDY_PLAN_SAVED',
+        'plans',
+        saved.id,
+        `Saved study plan "${saved.title}" (${saved.days.length} authored days · ${saved.status}).`
+      );
+      return saved;
+    },
+    [appendAuditLog, refreshPlansCatalog, user?.email]
+  );
+
+  const reviewStudyPlan = useCallback(
+    async (
+      planId: string,
+      status: PlanStatus,
+      reviewNotes: string,
+      actor: StaffActor
+    ): Promise<StudyPlanRecord> => {
+      const res = await supabaseCmsRequest(`/api/plans/${encodeURIComponent(planId)}/review`, 'PATCH', {
+        status,
+        reviewNotes,
+        reviewedByEmail: user?.email ?? actor.email,
+      });
+      const updated = res.plan as StudyPlanRecord;
+      await refreshPlansCatalog();
+      appendAuditLog(
+        actor,
+        'STUDY_PLAN_REVIEWED',
+        'plans',
+        planId,
+        `Reviewed plan "${updated.title}" -> ${status}.`
+      );
+      return updated;
+    },
+    [appendAuditLog, refreshPlansCatalog, user?.email]
+  );
+
+  const deleteStudyPlan = useCallback(
+    async (planId: string, actor: StaffActor): Promise<void> => {
+      await supabaseCmsRequest(`/api/plans/${encodeURIComponent(planId)}`, 'DELETE');
+      await refreshPlansCatalog();
+      appendAuditLog(
+        actor,
+        'STUDY_PLAN_DELETED',
+        'plans',
+        planId,
+        `Deleted study plan ${planId}.`
+      );
+    },
+    [appendAuditLog, refreshPlansCatalog]
+  );
+
+  const uploadPlanMedia = useCallback(
+    async (
+      file: File,
+      planId?: string
+    ): Promise<{
+      assetId: string;
+      mediaUrl: string;
+      publicUrl: string;
+      mimeType: string;
+      byteSize: number;
+    }> => {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ''));
+        reader.onerror = () => reject(new Error('Failed to read selected file.'));
+        reader.readAsDataURL(file);
+      });
+      const res = await fetch('/api/plans/media/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          planId,
+          originalFilename: file.name,
+          mimeType: file.type || 'application/octet-stream',
+          base64Data: dataUrl,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json?.error || `Upload failed (${res.status}).`);
+      }
+      return json;
+    },
+    []
+  );
+
+  const subscribeToStudyPlan = useCallback(
+    async (params: {
+      planId: string;
+      studyMode: PlanStudyMode;
+      visibleToFriends: boolean;
+    }): Promise<UserPlanSubscriptionRecord> => {
+      const nowIso = new Date().toISOString();
+      const optimistic: UserPlanSubscriptionRecord = {
+        id: `sub_${planUserId}_${params.planId}`,
+        userId: planUserId,
+        planId: params.planId,
+        studyMode: params.studyMode,
+        visibleToFriends: params.visibleToFriends,
+        isSaved:
+          planSubscriptions.find((s) => s.planId === params.planId)?.isSaved ?? false,
+        status: 'active',
+        startedAt:
+          planSubscriptions.find((s) => s.planId === params.planId)?.startedAt ?? nowIso,
+        reviewText: '',
+        updatedAt: nowIso,
+      };
+      setPlanSubscriptions((prev) => {
+        const idx = prev.findIndex((s) => s.planId === params.planId);
+        return idx >= 0 ? prev.map((s, i) => (i === idx ? optimistic : s)) : [optimistic, ...prev];
+      });
+      if (user?.uid && planUserId !== 'guest-local') {
+        try {
+          const res = await supabaseCmsRequest(
+            `/api/plans/user/${encodeURIComponent(planUserId)}/subscribe`,
+            'POST',
+            {
+              planId: params.planId,
+              studyMode: params.studyMode,
+              visibleToFriends: params.visibleToFriends,
+              status: 'active',
+            }
+          );
+          if (res.subscription) {
+            setPlanSubscriptions((prev) => {
+              const idx = prev.findIndex((s) => s.planId === params.planId);
+              return idx >= 0
+                ? prev.map((s, i) => (i === idx ? res.subscription : s))
+                : [res.subscription, ...prev];
+            });
+            return res.subscription as UserPlanSubscriptionRecord;
+          }
+        } catch {
+          // Keep optimistic local subscription
+        }
+      }
+      return optimistic;
+    },
+    [planSubscriptions, planUserId, user?.uid]
+  );
+
+  const toggleSaveStudyPlan = useCallback(
+    async (planId: string, isSaved: boolean): Promise<void> => {
+      const nowIso = new Date().toISOString();
+      setPlanSubscriptions((prev) => {
+        const idx = prev.findIndex((s) => s.planId === planId);
+        if (idx >= 0) {
+          return prev.map((s, i) => (i === idx ? { ...s, isSaved, updatedAt: nowIso } : s));
+        }
+        return [
+          {
+            id: `sub_${planUserId}_${planId}`,
+            userId: planUserId,
+            planId,
+            studyMode: 'solo',
+            visibleToFriends: false,
+            isSaved,
+            status: 'active',
+            startedAt: nowIso,
+            reviewText: '',
+            updatedAt: nowIso,
+          },
+          ...prev,
+        ];
+      });
+      if (user?.uid && planUserId !== 'guest-local') {
+        await supabaseCmsRequest(
+          `/api/plans/user/${encodeURIComponent(planUserId)}/subscribe`,
+          'POST',
+          { planId, isSaved }
+        ).catch(() => {});
+      }
+    },
+    [planUserId, user?.uid]
+  );
+
+  const setPlanItemCompleted = useCallback(
+    async (params: {
+      planId: string;
+      planDayId: string;
+      planDayItemId: string;
+      isCompleted: boolean;
+    }): Promise<void> => {
+      const nowIso = new Date().toISOString();
+      setPlanItemProgress((prev) => {
+        const idx = prev.findIndex(
+          (p) => p.planDayId === params.planDayId && p.planDayItemId === params.planDayItemId
+        );
+        const nextRec: UserPlanProgressRecord = {
+          id:
+            idx >= 0
+              ? prev[idx].id
+              : `prog_${planUserId}_${params.planDayId}_${params.planDayItemId}`,
+          userId: planUserId,
+          planId: params.planId,
+          planDayId: params.planDayId,
+          planDayItemId: params.planDayItemId,
+          isCompleted: params.isCompleted,
+          completedAt: nowIso,
+        };
+        return idx >= 0 ? prev.map((p, i) => (i === idx ? nextRec : p)) : [...prev, nextRec];
+      });
+      if (user?.uid && planUserId !== 'guest-local') {
+        await supabaseCmsRequest(
+          `/api/plans/user/${encodeURIComponent(planUserId)}/progress`,
+          'POST',
+          params
+        ).catch(() => {});
+      }
+    },
+    [planUserId, user?.uid]
+  );
+
+  const completeStudyPlan = useCallback(
+    async (params: { planId: string; rating?: number; reviewText?: string }): Promise<void> => {
+      const nowIso = new Date().toISOString();
+      setPlanSubscriptions((prev) => {
+        const idx = prev.findIndex((s) => s.planId === params.planId);
+        const existing = idx >= 0 ? prev[idx] : undefined;
+        const completedRec: UserPlanSubscriptionRecord = {
+          id: existing?.id ?? `sub_${planUserId}_${params.planId}`,
+          userId: planUserId,
+          planId: params.planId,
+          studyMode: existing?.studyMode ?? 'solo',
+          visibleToFriends: existing?.visibleToFriends ?? false,
+          isSaved: existing?.isSaved ?? false,
+          status: 'completed',
+          startedAt: existing?.startedAt ?? nowIso,
+          completedAt: existing?.completedAt ?? nowIso,
+          rating: params.rating ?? existing?.rating,
+          reviewText: params.reviewText ?? existing?.reviewText ?? '',
+          updatedAt: nowIso,
+        };
+        return idx >= 0
+          ? prev.map((s, i) => (i === idx ? completedRec : s))
+          : [completedRec, ...prev];
+      });
+      if (user?.uid && planUserId !== 'guest-local') {
+        await supabaseCmsRequest(
+          `/api/plans/user/${encodeURIComponent(planUserId)}/subscribe`,
+          'POST',
+          {
+            planId: params.planId,
+            status: 'completed',
+            rating: params.rating,
+            reviewText: params.reviewText,
+          }
+        ).catch(() => {});
+      }
+      void refreshPlansCatalog();
+    },
+    [planUserId, refreshPlansCatalog, user?.uid]
+  );
+
   return {
     ...state,
+    supabase,
+    supabaseConfigured: supabaseDirectConfigured,
+    supabaseDirectConfigured,
+    audioStorageBucket,
+    masterBooks,
+    bookEditions,
+    contentNodesByEdition,
+    audioAssets,
+    spotlights,
+    todaySpotlight,
+    cmsNotifications,
+    unreadCmsNotificationCount,
+    planCategories,
+    cmsPlans,
+    publishedPlans,
+    planSubscriptions,
+    planItemProgress,
+    refreshPlansCatalog,
+    refreshUserPlanState,
+    savePlanCategory,
+    reorderPlanCategories,
+    deletePlanCategory,
+    saveStudyPlan,
+    reviewStudyPlan,
+    deleteStudyPlan,
+    uploadPlanMedia,
+    subscribeToStudyPlan,
+    toggleSaveStudyPlan,
+    setPlanItemCompleted,
+    completeStudyPlan,
+    refreshSpotlights,
+    saveSpotlight,
+    deleteSpotlight,
+    uploadSpotlightMedia,
+    markCmsNotificationRead,
+    markAllCmsNotificationsRead,
+    triggerDailySpotlightReminder,
+    refreshUnifiedCatalog,
+    loadEditionContentNodes,
+    fetchMasterBooks: fetchMasterBooksFromSupabase,
+    fetchBookEditions: fetchBookEditionsFromSupabase,
+    fetchContentNodes: fetchContentNodesFromSupabase,
+    fetchAudioAssets: fetchAudioAssetsFromSupabase,
+    uploadAudioFileToS3: uploadAudioFileToSupabaseS3,
+    uploadAudioToSupabaseStorageBucket,
     currentAccountRole,
     publishedLawBooks,
     upsertCmsBook,

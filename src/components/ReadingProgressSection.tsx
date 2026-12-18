@@ -114,7 +114,8 @@ export function ReadingProgressSection({
 
   return (
     <section
-      aria-label="Reading Progress"
+      aria-label="Reading Activity"
+      data-testid="profile-reading-activity"
       className="rounded-[26px] border border-slate-200/90 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#121620] sm:p-5"
     >
       {/* Section Header */}
@@ -125,10 +126,10 @@ export function ReadingProgressSection({
           </div>
           <div className="min-w-0">
             <h2 className="font-display text-lg font-bold text-slate-950 dark:text-white">
-              Reading Progress
+              Reading Activity
             </h2>
             <p className="truncate text-xs text-slate-500 dark:text-slate-400">
-              Weekly reading time &amp; {monthlySummary.monthLabel} study goal
+              Daily reading minutes over the past 7 days &amp; {monthlySummary.monthLabel} study goal
             </p>
           </div>
         </div>
@@ -231,8 +232,8 @@ export function ReadingProgressSection({
         >
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <div>
-              <p className="text-[11px] font-bold uppercase tracking-[0.14em] text-slate-400">
-                Last 7 Days · Total Reading Time
+              <p className="text-[11px] font-bold uppercase tracking-[0.14em] text-slate-500 dark:text-slate-400">
+                Past 7 Days · Daily Reading Minutes
               </p>
               <p
                 data-weekly-total-minutes={weeklyTotalMinutes}

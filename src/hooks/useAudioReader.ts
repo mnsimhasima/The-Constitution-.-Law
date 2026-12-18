@@ -19,6 +19,7 @@ import {
   prefetchManualAudioClip,
   resolveManualAudioClipUrl,
 } from '../utils/manualAudioClient';
+import { resolveBackendUrl } from '../lib/nativeApiBridge';
 import { resolveEffectivePlaybackSpeed } from '../utils/chapterAudioSpeed';
 
 export type AudioPlayerState = AudioQueueState;
@@ -170,7 +171,7 @@ export function useAudioReader({
 
         if (cancelled || myToken !== playbackTokenRef.current) return;
 
-        const audioEl = new Audio(clipUrl);
+        const audioEl = new Audio(resolveBackendUrl(clipUrl));
         audioEl.preload = 'auto';
         const clipSpeed = resolveEffectivePlaybackSpeed(
           chapterSpeedsRef.current,

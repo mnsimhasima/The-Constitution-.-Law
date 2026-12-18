@@ -8,7 +8,29 @@ import {
   buildSupabasePublicObjectUrl,
   sanitizeS3Segment,
 } from './supabaseS3.ts';
+import {
+  getSupabaseAdmin,
+  isSupabaseNetworkError,
+  isSupabaseTemporarilyUnavailable,
+  markSupabaseUnreachable,
+  resetSupabaseAvailabilityForTests,
+} from './supabaseClient.ts';
 import { isValidRecordId, SupabaseDataService } from './supabaseDataService.ts';
+
+test('Supabase circuit breaker detects network failures and enables fast local fallback', () => {
+  resetSupabaseAvailabilityForTests();
+  assert.equal(isSupabaseNetworkError(new TypeError('fetch failed')), true);
+  assert.equal(isSupabaseNetworkError({ message: 'TypeError: fetch failed' }), true);
+  assert.equal(isSupabaseNetworkError(new Error('ETIMEDOUT connecting to host')), true);
+  assert.equal(isSupabaseNetworkError(new Error('duplicate key value violates unique constraint')), false);
+
+  assert.equal(isSupabaseTemporarilyUnavailable(), false);
+  markSupabaseUnreachable(60_000);
+  assert.equal(isSupabaseTemporarilyUnavailable(), true);
+  assert.equal(getSupabaseAdmin(), null);
+  resetSupabaseAvailabilityForTests();
+  assert.equal(isSupabaseTemporarilyUnavailable(), false);
+});
 
 test('Supabase S3 helpers sanitize path traversal and URL-encode bucket names with spaces', () => {
   assert.equal(sanitizeS3Segment('../../etc/passwd'), 'etc-passwd');
